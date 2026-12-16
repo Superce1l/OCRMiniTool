@@ -164,7 +164,7 @@ python）。不要 `cd` 到别的目录再调用相对路径的 `cli.py`——�
 | `label` | string | 模型原始标签（小写原值，如 `image_caption`；`__raw__` 段落在 `type` 里归为 `text`） |
 | `level` | int \| null | 层级（标题级别等；无层级为 `null`） |
 | `bbox` | `[x1, y1, x2, y2]` \| null | **模型原始像素坐标**（相对该页图像，左上原点；不随 `--pages`/dpi 换算；模型未给则为 `null`） |
-| `text` | string | 该块渲染出的文本片段（Markdown 子串，与页面 Markdown 同口径） |
+| `text` | string | 该块渲染出的文本片段（Markdown 子串，与页面 Markdown 同口径）。**图片/图表块**（`type` 为 `image` / `chart` 等）的 `text` 是占位符 `*［图片区域 第N页 (x1,y1)-(x2,y2)］*`，真实位置看 `bbox`；开了 `--extract-images` 后 Markdown 里换成图片链接，`blocks` 里仍保留占位符文本 |
 | `mergePrev` | bool | 该块是否属于与上一块合并的行（列合并/跨页链的头块为 `false`） |
 
 - **旧引擎没有 `blocks`** 时：`results[].blocks` 为 `[]`、`pages[].blocks` 为 `[]`

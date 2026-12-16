@@ -50,7 +50,7 @@
   **不新增任何运行时依赖**，保存按钮与自动落盘都支持
 - 🔎 **结果内查找 / 替换**：在原文视图里查找、上一个/下一个定位、替换与全部替换，
   改完仍可保存（多页结果按当前页处理，「全部」视图只读）
-- 🖼️ **图片区域提取**（可选）：按版面框把页面里的图片 / 图表 / 公式截图裁成 PNG 存到
+- 🖼️ **图片区域提取**（可选）：模型标成图片 / 图表的区域按版面框裁成 PNG 存到
   `<结果名>_assets/`，Markdown 里的「图片区域」占位符换成可点开的图片链接，预览里直接显示；
   识别失败或取消时自动回收，删除历史连带删除；CLI 用 `--extract-images`
 - 🕘 **最近识别**：`outputs/` 产出列表，点击回填查看；删除进回收站；列表项带**源图首页缩略图**
@@ -214,7 +214,7 @@ webview/locales/        # 语言包 en / zh（前后端共用，加语言=加一
 assets/make_icon.py     # 图标生成（Pillow 绘制 → PNG/ICO）
 OCRMiniTool.spec        # PyInstaller onedir 打包配置
 runtime_hook_utf8.py    # 冻结运行时 UTF-8 / 证书修复钩子
-tests/                  # 回归套件（stdlib unittest，1102 用例，无需模型/GPU/GUI）
+tests/                  # 回归套件（stdlib unittest，1110 用例，无需模型/GPU/GUI；fixtures/ 存真实模型输出）
 tools/check.py          # 静态体检（语法/JSON/语言包键对齐/i18n 键引用/行尾）
 tools/normalize_eol.py  # 行尾归一（幂等）
 .github/workflows/ci.yml# CI：测试 + 体检 + 前端消毒器对抗测试
