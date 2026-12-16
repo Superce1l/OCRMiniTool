@@ -14,7 +14,7 @@
 ## 主要特色
 
 - 🖼️ **图片 / PDF → Markdown**：jpg・png・bmp・webp・tiff 拖入即识；
-  PDF 自动逐页转图（pymupdf）
+  PDF 自动逐页转图（pymupdf，**在内存里渲染**、按分组惰性生成，不再写临时 PNG）
 - 📚 **两种识别模式**：**合并解析**（多文件当作同一文档的多页，一次请求带跨页上下文）
   与 **批量识别**（每个文件独立识别、独立出结果，失败不中断队列，可随时取消）
 - 🔍 **图像切片三档**：**自动**（单图 gundam、多页 base，与上游一致）/ 强制
@@ -50,6 +50,14 @@
   **不新增任何运行时依赖**，保存按钮与自动落盘都支持
 - 🔎 **结果内查找 / 替换**：在原文视图里查找、上一个/下一个定位、替换与全部替换，
   改完仍可保存（多页结果按当前页处理，「全部」视图只读）
+- 🖼️ **图片区域提取**（可选）：按版面框把页面里的图片 / 图表 / 公式截图裁成 PNG 存到
+  `<结果名>_assets/`，Markdown 里的「图片区域」占位符换成可点开的图片链接，预览里直接显示；
+  识别失败或取消时自动回收，删除历史连带删除；CLI 用 `--extract-images`
+- 🕘 **最近识别**：`outputs/` 产出列表，点击回填查看；删除进回收站；列表项带**源图首页缩略图**
+  （`outputs/.thumbs/`，可关）
+- 🔌 **本机 HTTP API**：`--port` 固定端口（或环境变量 `OCRMT_PORT`）；`/api/jobs` 异步识别
+  （立即返回 jobId、轮询取结果、可取消）；`GET /api/openapi.json` 给出 OpenAPI 3.0 文档
+  （见 [docs/api.md](docs/api.md)）
 - ⏹️ **识别可中断**：流式解码 + 实时「已生成 N 字」，取消在**解码阶段** 1～2
   秒内生效；视觉编码的单次前向不可中断（长页可达数十秒～数分钟，界面会如实提示）
 - 🧩 **推理引擎按需下载**：安装包不含 PyTorch（~145MB 级；v1.2.0 实测 zip 约 144MB）；模型页按显卡二选一
@@ -157,6 +165,8 @@
 | **PDF 页范围** | 只识别 PDF 的指定页，如 `1-3,5,10-`（留空＝全部；仅对 PDF 生效；大 PDF 只选几页时不受 150 页护栏限制） |
 | **合并段落断行** | 把被硬换行拆开的同段文本接回去（跳过代码、表格、列表；诗歌等特殊排版请关闭）。默认关闭 |
 | **中英文之间加空格** | 在中文与英文/数字之间补一个空格（跳过 URL、代码、表格）。默认关闭 |
+| **提取图片区域** | 把页面里的图片 / 图表 / 截图按版面框裁成 PNG，存到输出目录的 `<结果名>_assets/`，Markdown 里的「图片区域」占位符换成图片链接（预览可显示）。只对 Markdown 输出生效；默认关闭 |
+| **最近识别显示缩略图** | 为每份结果保存一张源图首页的小预览（`outputs/.thumbs/`），显示在「最近识别」列表里；默认开启 |
 | **输出目录** | 识别结果与「最近识别」的保存位置；留空 = 程序目录下 `outputs`。改目录不移动已有文件；目录不可写会直接提示 |
 | **外观主题** | 浅色／深色／跟随系统 |
 | **界面缩放** | 调整文字与控件大小 |
@@ -198,16 +208,17 @@ proc_guard.py           # Windows Job Object（进程退出连带清理）
 motw_unblock.py         # 启动自清 Mark-of-the-Web（onedir 发行版必需）
 version.py              # 版本单一事实来源
 cli.py                  # 无头命令行入口（不开窗口、不起 server；见 docs/cli.md）
+openapi_schema.py       # 本机 HTTP API 的 OpenAPI 3.0 文档（GET /api/openapi.json）
 webview/                # 前端（HTML / CSS / JS）
 webview/locales/        # 语言包 en / zh（前后端共用，加语言=加一份 JSON）
 assets/make_icon.py     # 图标生成（Pillow 绘制 → PNG/ICO）
 OCRMiniTool.spec        # PyInstaller onedir 打包配置
 runtime_hook_utf8.py    # 冻结运行时 UTF-8 / 证书修复钩子
-tests/                  # 回归套件（stdlib unittest，956 用例，无需模型/GPU/GUI）
+tests/                  # 回归套件（stdlib unittest，1102 用例，无需模型/GPU/GUI）
 tools/check.py          # 静态体检（语法/JSON/语言包键对齐/i18n 键引用/行尾）
 tools/normalize_eol.py  # 行尾归一（幂等）
 .github/workflows/ci.yml# CI：测试 + 体检 + 前端消毒器对抗测试
-docs/                   # 探索报告、领域探查、CLI 文档
+docs/                   # 探索报告、领域探查、CLI 文档、HTTP API 文档（docs/api.md）
 ```
 
 ---
@@ -321,6 +332,7 @@ python downloader.py [目标目录]     # 不启动界面，直接下载/续传
 python cli.py --input 扫描件/ --recursive --out 输出/          # 整目录
 python cli.py --input 合同.pdf --pages 1-3 --format txt        # PDF 指定页
 python cli.py --input 长图.png --crop-mode base --json         # 结构化输出到 stdout
+python cli.py --input 图表.png --out 输出/ --extract-images     # 图片区域裁成 PNG + 链接
 python cli.py status                                           # 模型/环境状态（不加载模型）
 ```
 
@@ -328,6 +340,21 @@ python cli.py status                                           # 模型/环境�
   3 部分失败）见 [docs/cli.md](docs/cli.md)。
 - 仅承诺**源码运行**：打包版是 `console=False`，没有控制台可写；要发布 CLI
   需要另出一个 `console=True` 的独立 EXE。
+
+### 本机 HTTP API（可选）
+
+桌面程序本身就是本机 HTTP server，可用固定端口启动后给其它脚本 / Agent 调用：
+
+```bash
+python app_webview.py --port 8770          # 或设环境变量 OCRMT_PORT=8770
+curl -s http://127.0.0.1:8770/api/openapi.json | head          # OpenAPI 3.0 文档
+curl -s -X POST http://127.0.0.1:8770/api/jobs -H "Content-Type: application/json" \
+     -d '{"paths":["D:/docs/a.pdf"]}'                           # 异步识别：立即返回 jobId
+curl -s http://127.0.0.1:8770/api/jobs/<jobId>                   # 轮询：running / done / error / cancelled
+```
+
+只绑定 127.0.0.1、校验 Host/Origin；同一时刻只有一个识别任务（忙时 409 不排队）。
+端点、字段与示例见 [docs/api.md](docs/api.md)。
 
 ---
 
