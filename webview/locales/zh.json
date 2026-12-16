@@ -332,5 +332,12 @@
   "msg.retryNoSource": "失败文件已不在待识别列表中，无法重试（文件可能已被移除）",
   "msg.batchErrorTitle": "失败原因",
   "prog.reading": "读取文件…",
-  "err.envSwitchNeedsRestart": "环境引擎组件切换需要重启应用（当前进程已加载旧组件的 DLL，无法覆盖）；请先退出程序，重新打开后再下载另一版本。"
+  "err.envSwitchNeedsRestart": "环境引擎组件切换需要重启应用（当前进程已加载旧组件的 DLL，无法覆盖）；请先退出程序，重新打开后再下载另一版本。",
+  "err.pdfOpenFailed": "无法打开 PDF：{name}（{err}）",
+  "err.noJob": "任务不存在或已结束",
+  "set.extractImages": "提取图片区域",
+  "set.extractImagesDesc": "把页面里的图片/图表按版面框裁成 PNG 存到 <结果名>_assets/，Markdown 里的占位符换成图片链接（仅 Markdown 输出）",
+  "set.historyThumbs": "最近识别显示缩略图",
+  "set.historyThumbsDesc": "为每份结果保存一张源图首页的小预览（outputs/.thumbs），显示在最近识别列表里。",
+  "result.imagesCount": "图片 {n} 张"
 }

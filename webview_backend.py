@@ -19,12 +19,14 @@ import inspect
 import locale
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from applog import (log_download, log_error, log_info, log_model, log_ocr,
                     log_warn)
@@ -70,6 +72,10 @@ DEFAULT_SETTINGS = {
     "cjkSpacing": False,     # 后处理：中英文/数字之间补空格
     # ── E19：可配置输出目录（空 = 程序目录下 outputs，即模块级 OUTPUT_DIR）
     "outputDir": "",
+    # ── E15：图片区域提取（仅 Markdown 输出生效；裁出的图写 <stem>_assets/）
+    "extractImages": False,
+    # ── E20：历史列表缩略图（源图首页缩略图写 outputs/.thumbs/，可关）
+    "historyThumbs": True,
 }
 
 # 目录扫描 / 路径直读共用：允许的扩展名（与 ocr_engine 的图片扩展 + pdf 对齐）
@@ -83,7 +89,116 @@ _CROP_MODES = ("auto", "gundam", "base")
 _OUT_FORMATS = ("md", "txt", "json", "docx", "xlsx")   # 落盘格式（E2/E9/E10）
 _OFFICE_FORMATS = ("docx", "xlsx")                    # 由 office_export 生成的两种
 _ENGINE_GROUP_KWARGS = ("max_page_tokens", "max_merged_pages", "drop_headers",
-                        "page_range", "join_lines", "cjk_spacing")
+                        "page_range", "join_lines", "cjk_spacing", "image_sink")
+# E15：预览路由 / 提取产物允许的图片后缀（只认这几类，别的后缀一律 404）
+_ASSET_IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg",
+                     ".jpeg": "image/jpeg", ".webp": "image/webp",
+                     ".gif": "image/gif", ".bmp": "image/bmp"}
+MAX_ASSET_BYTES = 32 * 1024 * 1024     # 单张预览图上限（防把大文件整个读进内存）
+# E20：缩略图最长边（像素）；JPEG 给不透明图、PNG 给带 alpha 的图
+THUMB_SIZE = (160, 160)
+THUMB_DIRNAME = ".thumbs"
+# E18：异步任务只保留最近 MAX_JOBS 个已结束的（结果含全文+blocks，必须有界）
+MAX_JOBS = 16
+_ASSETS_SUFFIX = "_assets"
+_UNSAFE_LINK_CHARS_RE = re.compile(r"[^\w.\-]+", re.UNICODE)
+
+
+def asset_dir_name(stem: str) -> str:
+    """E15：`<stem>_assets`——把空格/括号/引号等对 Markdown 链接不友好的字符
+    换成下划线（`报告 (1)` → `报告_1_assets`），限制长度，空值回退 result。
+    纯函数：引擎的 sink、历史删除、测试都用它算同一个目录名。
+
+    注意映射是**有损**的（`scan (1)` 与 `scan_1` 同名），所以：
+      • 预留主文件名时（reserve_asset_stem）要同时避开已存在的资源目录；
+      • AssetSink 绝不覆盖已存在的图片；
+      • 删除历史的连带清理要确认没有别的结果还在用同一个目录。
+    """
+    safe = _UNSAFE_LINK_CHARS_RE.sub("_", str(stem or "")).strip("._")
+    safe = re.sub(r"_{2,}", "_", safe) or "result"
+    return f"{safe[:64]}{_ASSETS_SUFFIX}"
+
+
+def reserve_asset_stem(out_dir: Path, name: str, ext: str,
+                       limit: int = 1000) -> str:
+    """E15：为「将要落盘的 `<name>.<ext>`」预留一个不冲突的主文件名。
+
+    与 `_save_output` 的同名递增规则一致（`name` → `name (1)` → …），但**同时**
+    避开已存在的 `<stem>_assets/` 目录：资源目录名是有损映射，`scan (1)` 与
+    `scan_1` 都映射到 `scan_1_assets`，如果只看 .md 是否存在，第二次识别就会把
+    图片写进第一次结果的目录里（评审发现的跨结果覆盖）。纯函数，GUI 与 CLI 共用。
+    """
+    out_dir = Path(out_dir)
+    stem, i = name, 1
+    while ((out_dir / f"{stem}.{ext}").exists()
+           or (out_dir / asset_dir_name(stem)).exists()):
+        stem = f"{name} ({i})"
+        i += 1
+        if i > limit:                      # 防御：同名上万份时别死循环
+            stem = f"{name} ({limit})"
+            break
+    return stem
+
+
+class AssetSink:
+    """E15：引擎 `image_sink` 的落盘实现。
+
+    引擎每裁出一张图就调一次：写 `<输出目录>/<stem>_assets/page{p}_img{k}.png`
+    （先 .tmp 再 os.replace，原子），返回写进 Markdown 的相对链接
+    `<stem>_assets/page{p}_img{k}.png`——相对输出目录，任何 Markdown 阅读器都能
+    直接打开。识别失败/取消/最终不是 md 落盘时 `rollback()` 只删**本次**写的
+    文件（目录是本次新建的才顺手删空目录），不碰用户已有的同名资源。
+
+    **绝不覆盖**：目标文件已存在（目录是以前留下的）时返回 None，引擎会保留
+    该处的占位符——宁可少一张图，也不改写另一份结果的图片。
+    """
+
+    def __init__(self, out_dir: Path, stem: str):
+        self.out_dir = Path(out_dir)
+        self.stem = str(stem)
+        self.dir = self.out_dir / asset_dir_name(self.stem)
+        self.rel = self.dir.name
+        self.written: list[Path] = []
+        self._created_dir = False
+
+    def __call__(self, page_no, idx, image, bbox):
+        name = f"page{int(page_no)}_img{int(idx)}.png"
+        target = self.dir / name
+        if target.exists():
+            return None                      # 不是本次创建的文件：不覆盖
+        if not self.dir.exists():
+            self.dir.mkdir(parents=True)
+            self._created_dir = True
+        tmp = target.with_name(target.name + ".tmp")
+        try:
+            image.save(tmp, "PNG")
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        self.written.append(target)
+        return f"{self.rel}/{name}"
+
+    def rollback(self) -> int:
+        """删掉本次写的图片；返回删掉的文件数。永不抛。"""
+        n = 0
+        for p in self.written:
+            try:
+                p.unlink(missing_ok=True)
+                n += 1
+            except OSError:
+                pass
+        self.written.clear()
+        if self._created_dir:
+            try:
+                self.dir.rmdir()              # 非空（用户已有文件）会抛，忽略
+            except OSError:
+                pass
+            self._created_dir = False
+        return n
 
 
 def _office_export():
@@ -294,7 +409,7 @@ def normalize_settings_patch(patch: dict) -> tuple[dict, dict | None]:
         if v and not _is_valid_page_spec(v):
             return {}, _bad_value("pdfPageRange", out["pdfPageRange"])
         out["pdfPageRange"] = v
-    for key in ("joinLines", "cjkSpacing"):
+    for key in ("joinLines", "cjkSpacing", "extractImages", "historyThumbs"):
         if key in out:
             v = _as_bool(out[key])
             if v is None:
@@ -606,6 +721,10 @@ class WebBackend:
         # E9/E10：最近一次 merged 结果的结构化 blocks（供 /api/export-office
         # 在响应里直接返回 docx/xlsx 字节，不写盘）；无 blocks 时不缓存
         self._last_result = None
+        # E18：异步识别任务（/api/jobs）；同一时刻至多一个在跑（不排队）
+        self._jobs: dict[str, dict] = {}
+        self._job_lock = threading.Lock()
+        self._job_running: str | None = None
 
     # ── 事件与设置 ───────────────────────────────────────────
     def _emit(self, event: str, payload: dict):
@@ -676,6 +795,9 @@ class WebBackend:
                 # outDir=解析后的绝对落盘目录，前端展示/打开目录都用它）
                 "outputDir": str(cur.get("outputDir") or ""),
                 "outDir": str(self.output_dir()),
+                # E15 / E20：图片区域提取、历史缩略图
+                "extractImages": bool(cur.get("extractImages", False)),
+                "historyThumbs": bool(cur.get("historyThumbs", True)),
                 "languages": available_languages(),
                 "defaultModelDir": str(BASE_DIR / MODEL_SUBDIR),
                 # 源码运行才可切换解释器；PyInstaller 冻结版前端隐藏该设置
@@ -1170,16 +1292,43 @@ class WebBackend:
 
             threading.Thread(target=_ticker, name="ocr-ticker",
                              daemon=True).start()
+            # E15：设置开启且落盘格式是 md → 先预留主文件名（同名递增），裁出的
+            # 图片写 <stem>_assets/，Markdown 里的链接才能与主文件名对上
+            sink = self._make_image_sink(name, str(self._settings_raw().get("outFormat", "md")))
             try:
                 log_ocr(f"开始识别：{name}（{total} 个文件）")
                 result = self._call_engine_recognize(
                     paths, prompt=prompt, progress_cb=_cb,
-                    cancel_event=self.cancel_event)
+                    cancel_event=self.cancel_event, image_sink=sink)
+            except BaseException:
+                if sink is not None:
+                    sink.rollback()            # 失败/取消：不留无主图片
+                raise
             finally:
                 stop_ticker.set()
 
-            out_path = self._save_output(
-                name, result, self._settings_raw().get("outFormat", "md"))
+            fmt_now = str(self._settings_raw().get("outFormat", "md"))
+            try:
+                out_path = self._save_output(
+                    name, result, fmt_now,
+                    stem=sink.stem if sink is not None else None)
+            except BaseException:
+                if sink is not None:
+                    sink.rollback()            # 主文件没落盘：图片也不能留
+                raise
+            images = result.get("images") if isinstance(result, dict) else None
+            if sink is not None:
+                if out_path.suffix.lower() == ".md":
+                    if images:
+                        log_ocr(f"图片区域提取：{len(images)} 张 → {sink.dir.name}/")
+                else:
+                    # 识别中途把输出格式改成了非 md：链接不会落盘，图片回滚
+                    dropped = sink.rollback()
+                    if dropped:
+                        log_warn(f"输出格式不再是 Markdown，已回滚 {dropped} 张提取图片")
+                    images = []
+            # E20：源图首页缩略图（历史列表用）；失败不影响识别结果
+            self._maybe_save_thumbnail(paths[0], out_path)
             elapsed = result.get("elapsed", time.time() - t0)
             log_ocr(f"识别完成：{name}（{len(result.get('pages', []))} 页，"
                     f"{elapsed:.0f}s）→ {out_path.name}")
@@ -1197,12 +1346,16 @@ class WebBackend:
                 "cancelled": False,
             }
             # 引擎新增的中性字段原样透传（截断/页数不符/分组/丢弃块/表格告警/
-            # 版面块）；旧引擎没有这些键就自然缺省，不报错。
+            # 版面块/提取的图片）；旧引擎没有这些键就自然缺省，不报错。
             for key in ("truncated", "pagesMismatch", "finishReason",
                         "groups", "droppedBlocks", "tokens", "tableWarnings",
                         "blocks"):
                 if key in result:
                     payload[key] = result[key]
+            # E15：提取记录与资源目录名（前端提示用；未开启/旧引擎为空）
+            payload["images"] = list(images or [])
+            if sink is not None and images:
+                payload["assetsDir"] = sink.dir.name
             # 期望页数 / 实际页数：界面提示条要说清「期望 N 页、实际 M 页」，
             # 只靠 truncated/pagesMismatch 布尔值说不清差多少。
             inf = result.get("infer")
@@ -1317,12 +1470,26 @@ class WebBackend:
                                     tr("prog.batchFile", label=label,
                                        stage=stage, time=time_s))
 
+                sink = self._make_image_sink(
+                    self._sanitize_name(Path(display).stem), fmt)
                 try:
                     result = self._call_engine_recognize(
                         [path], prompt=prompt, progress_cb=_file_cb,
-                        cancel_event=self.cancel_event)
-                    out_path = self._save_output(
-                        self._sanitize_name(Path(display).stem), result, fmt)
+                        cancel_event=self.cancel_event, image_sink=sink)
+                    try:
+                        out_path = self._save_output(
+                            self._sanitize_name(Path(display).stem), result, fmt,
+                            stem=sink.stem if sink is not None else None)
+                    except BaseException:
+                        if sink is not None:
+                            sink.rollback()
+                        raise
+                    b_images = result.get("images") if isinstance(result, dict) else None
+                    if sink is not None and out_path.suffix.lower() != ".md":
+                        sink.rollback()                # 非 md 落盘：链接不会生效
+                        b_images = []
+                    # E20：每个成功条目一张源图首页缩略图
+                    self._maybe_save_thumbnail(path, out_path)
                     chars = len(result.get("text", ""))
                     item = {"name": display, "ok": True,
                             "text": result.get("text", ""),
@@ -1336,6 +1503,10 @@ class WebBackend:
                                 "tableWarnings", "blocks"):
                         if key in result:
                             item[key] = result[key]
+                    # E15：提取记录与资源目录名
+                    item["images"] = list(b_images or [])
+                    if sink is not None and b_images:
+                        item["assetsDir"] = sink.dir.name
                     inf = result.get("infer")
                     if isinstance(inf, dict):
                         if inf.get("expectedPages") is not None:
@@ -1346,6 +1517,8 @@ class WebBackend:
                     log_ocr(f"批量 {i + 1}/{total} 完成：{display}"
                             f"（{chars} 字，{result.get('elapsed', 0):.0f}s）")
                 except EngineError as e:
+                    if sink is not None:
+                        sink.rollback()                 # 失败/取消：不留无主图片
                     if self.cancel_event.is_set():
                         cancelled = True
                         items.append({"name": display, "ok": False,
@@ -1361,6 +1534,12 @@ class WebBackend:
                                   "error": str(e)[:4000], "text": "",
                                   "elapsed": time.time() - f_start,
                                   "chars": 0})
+                except BaseException:
+                    # 非 EngineError（写盘 OSError、编程错误…）：同样回滚本文件的
+                    # 图片再往上抛——不留无主图片，也不吞掉真错误
+                    if sink is not None:
+                        sink.rollback()
+                    raise
 
             if progress_cb:
                 progress_cb(1.0, tr("prog.cancelled") if cancelled
@@ -1510,11 +1689,40 @@ class WebBackend:
             return None
         return out
 
-    def _save_output(self, name: str, result: dict, fmt: str = "md") -> Path:
+    def _reserve_stem(self, name: str, ext: str) -> str:
+        """E15：为 `<name>.<ext>` 预留主文件名（同名递增 (1)(2)…），**同时避开
+        已存在的 `<stem>_assets/` 目录**（资源目录名是有损映射，见 reserve_asset_stem）。
+
+        必须在识别**之前**算出来：引擎裁图时就要知道资源目录名
+        `<stem>_assets/`，而同名递增的序号只有看了目录才知道。识别期间后端
+        是单任务的，预留后到落盘之间不会被本程序的另一次识别抢占。
+        """
+        return reserve_asset_stem(self.output_dir(), self._sanitize_name(name), ext)
+
+    def _make_image_sink(self, name: str, fmt: str) -> AssetSink | None:
+        """E15：设置 extractImages 开启且落盘格式是 md → AssetSink，否则 None。
+
+        只有 md 落盘才有意义：txt/json/docx/xlsx 里不会出现图片链接；图片
+        提取还有磁盘/隐私成本，别的格式不开。
+        """
+        if not bool(self._settings_raw().get("extractImages", False)):
+            return None
+        if str(fmt or "md") not in _OUT_FORMATS:
+            fmt = "md"
+        if fmt != "md":
+            return None
+        return AssetSink(self.output_dir(), self._reserve_stem(name, "md"))
+
+    def _save_output(self, name: str, result: dict, fmt: str = "md",
+                     stem: str | None = None) -> Path:
         """识别结果落盘。fmt = md / txt / json / docx / xlsx。
 
         先写 `<out>.tmp` 再 os.replace：中途崩溃/被杀不会留下半截结果文件
         （旧实现直接 write_text，断电或 os._exit 会留下截断的 .md）。
+
+        stem（E15）：调用方已预留的主文件名（不含扩展名）；给了就用它，
+        保证 Markdown 里的 `<stem>_assets/...` 链接与实际文件名一致。不给
+        时与旧行为完全相同（按 name 同名递增）。
 
         json（E2）结构：
           {"version": 1, "name": "<净化后的名字>",
@@ -1533,10 +1741,11 @@ class WebBackend:
             if saved is not None:
                 return saved
             ext = "md"                           # 降级：走下面的 Markdown 分支
-        out = out_dir / f"{name}.{ext}"
+        base = self._sanitize_name(stem) if stem else name
+        out = out_dir / f"{base}.{ext}"
         i = 1
-        while out.exists():
-            out = out_dir / f"{name} ({i}).{ext}"
+        while out.exists():                      # 预留后极少触发（外部竞争）
+            out = out_dir / f"{base} ({i}).{ext}"
             i += 1
         pages = result.get("pages") or [result.get("text", "")]
         if fmt == "json":
@@ -1664,9 +1873,17 @@ class WebBackend:
                              if q.suffix.lower() in (".md", ".txt")),
                             key=lambda x: x.stat().st_mtime,
                             reverse=True)[:50]:
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
                 items.append({"name": p.name, "path": str(p),
-                              "mtime": int(p.stat().st_mtime),
-                              "size": p.stat().st_size})
+                              "mtime": int(st.st_mtime),
+                              "size": st.st_size,
+                              # E20：缩略图开着且文件在才为真（关掉设置后列表
+                              # 里已有的缩略图也应立刻消失）
+                              "thumb": (self._thumbs_enabled()
+                                        and self._thumb_existing(p.stem) is not None)})
             return {"items": items}
         except Exception:
             return {"items": []}
@@ -1678,7 +1895,11 @@ class WebBackend:
             return {"ok": False, "error": tr("err.noRecord")}
         try:
             text = p.read_text(encoding="utf-8")
-            return {"ok": True, "name": p.name, "text": text}
+            out = {"ok": True, "name": p.name, "text": text}
+            # E15：这份结果是否带有提取图片（资源目录还在）；前端只用来提示
+            assets = self.output_dir() / asset_dir_name(p.stem)
+            out["assetsDir"] = assets.name if assets.is_dir() else ""
+            return out
         except OSError as e:
             return {"ok": False, "error": str(e)}
 
@@ -1688,9 +1909,63 @@ class WebBackend:
             return {"ok": False, "error": tr("err.noRecord")}
         try:
             recycle = self._recycle_file(p)
-            return {"ok": True, "recycled": recycle}
+            # E15 / E20：连带删掉这份结果的附属物——提取图片目录与缩略图。
+            # 用户删的是「这条结果」，留下孤儿图片/缩略图只会占盘且不可见；
+            # 但别的结果还在共用同一个目录/缩略图时保留（见 _remove_companions）。
+            removed = self._remove_companions(p.stem, keep=p)
+            return {"ok": True, "recycled": recycle, "removed": removed}
         except Exception as e:
             return {"ok": False, "error": str(e)}
+
+    def _remove_companions(self, stem: str, keep: Path | None = None) -> list[str]:
+        """删掉 <stem>_assets/ 目录与 .thumbs/<stem>.*（优先回收站）。
+
+        只删**本程序命名规则**能算出来的那两个路径，且**没有别的结果还在用**：
+        资源目录名是有损映射（`scan (1)` 与 `scan_1` 同目录）、缩略图按 stem 共享
+        （`report.md` 与 `report.txt` 同一张）——输出目录里还有其它结果映射到
+        同一个目录/同名缩略图时就保留（keep 是刚被删的主文件，排除在外）。
+        任何失败只跳过，不让「删除历史」整体失败。返回被删掉的相对路径列表。
+        """
+        removed: list[str] = []
+        out_dir = self.output_dir()
+        assets = out_dir / asset_dir_name(stem)
+        if assets.is_dir() and not self._shared_with_other_result(assets.name, keep):
+            if self._recycle_dir(assets) or not assets.exists():
+                removed.append(assets.name)
+        for thumb in self._thumb_candidates(stem):
+            if thumb.is_file() and not self._shared_with_other_result(
+                    f"{THUMB_DIRNAME}/{thumb.name}", keep, thumbs_only=True):
+                try:
+                    self._recycle_file(thumb)
+                    removed.append(f"{THUMB_DIRNAME}/{thumb.name}")
+                except Exception:
+                    pass
+        return removed
+
+    def _shared_with_other_result(self, companion: str, keep: Path | None,
+                                  thumbs_only: bool = False) -> bool:
+        """companion（相对输出目录）是否还被另一份结果使用。
+
+        资源目录：任何 `asset_dir_name(p.stem) == 目录名` 的结果文件（.md/.txt/
+        .json/.docx/.xlsx）还在就算共用；缩略图：同名 stem 的结果文件还在就算。
+        """
+        out_dir = self.output_dir()
+        name = companion.split("/", 1)[-1]
+        try:
+            entries = list(out_dir.iterdir())
+        except OSError:
+            return True                       # 列不出来就宁可不删
+        for p in entries:
+            if not p.is_file() or p == keep:
+                continue
+            if p.suffix.lower() not in (".md", ".txt", ".json", ".docx", ".xlsx"):
+                continue
+            if thumbs_only:
+                if p.stem + p.suffix.lower() != name and Path(name).stem == p.stem:
+                    return True
+            elif asset_dir_name(p.stem) == name:
+                return True
+        return False
 
     def _history_path(self, name: str) -> Path:
         """历史文件名 → 输出目录下的实际路径（保持 .md/.txt 后缀；E19）。
@@ -1724,6 +1999,168 @@ class WebBackend:
         except Exception:
             p.unlink(missing_ok=True)
             return False
+
+    # 本程序生成的资源文件名（page{N}_img{K}.png）；回退到永久删除前用它确认
+    # 目录里只有我们自己的产物，绝不 rmtree 用户手工放进去的东西
+    _OWNED_ASSET_RE = re.compile(r"^page\d+_img\d+\.png(\.tmp)?$")
+
+    @classmethod
+    def _recycle_dir(cls, p: Path) -> bool:
+        """目录删除到回收站（优先）。
+
+        回收站这条路失败（超时 / 没有 PowerShell / send2trash 异常）时，**只有**
+        目录里全是本程序生成的 `pageN_imgK.png` 才回退永久删除——这些都是可
+        重新识别再生的产物；目录里有任何别的文件就原样留着、返回 False。
+        """
+        try:
+            try:
+                from send2trash import send2trash
+                send2trash(str(p))
+                return True
+            except ImportError:
+                pass
+            ps = ("Add-Type -AssemblyName Microsoft.VisualBasic; "
+                  f"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("
+                  f"'{str(p).replace(chr(39), chr(39) * 2)}', "
+                  f"'OnlyErrorDialogs', 'SendToRecycleBin')")
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, timeout=30)
+            return not p.exists()
+        except Exception:
+            try:
+                entries = list(p.iterdir())
+            except OSError:
+                return False
+            if entries and all(cls._OWNED_ASSET_RE.match(e.name) for e in entries):
+                shutil.rmtree(p, ignore_errors=True)
+            return False
+
+    # ── E15：结果里的图片资源（GUI 预览用）────────────────────────
+    def read_output_asset(self, rel: str) -> tuple[bytes, str]:
+        """读输出目录下的一张图片，返回 (字节, MIME)。不在目录内/非图片/过大
+        → FileNotFoundError（server 转 404）。
+
+        Markdown 里是相对输出目录的链接（`<stem>_assets/page1_img1.png`），
+        预览时前端把它转成 `/api/output-asset?path=…`。安全边界与
+        history-read 同级：resolve 后必须仍在输出目录内（符号链接/目录联接
+        一律跳出即拒绝），后缀只认图片，单文件 ≤ MAX_ASSET_BYTES。
+        """
+        base = self.output_dir().resolve()
+        rel = str(rel or "")
+        if not rel or "\x00" in rel:
+            raise FileNotFoundError("empty path")
+        # 绝对路径 / 盘符 / UNC 一律在 resolve **之前**拒绝：`base / "\\\\host\\share"`
+        # 的结果就是那个 UNC 路径本身，resolve() 会先去碰网络（NTLM 外泄面）
+        # 再谈边界；跨站 <img> 的 GET 不带 Origin，能过 Host 校验。
+        if (os.path.isabs(rel) or PureWindowsPath(rel).drive
+                or rel.startswith(("\\\\", "//")) or rel.startswith("/")):
+            raise FileNotFoundError("absolute path")
+        try:
+            target = (base / rel).resolve()
+            target.relative_to(base)
+        except (OSError, ValueError, RuntimeError) as e:
+            raise FileNotFoundError("outside output dir") from e
+        try:
+            if not target.is_file() or target.suffix.lower() not in _ASSET_IMAGE_MIME:
+                raise FileNotFoundError("not an image asset")
+            if target.stat().st_size > MAX_ASSET_BYTES:
+                raise FileNotFoundError("asset too large")
+            return target.read_bytes(), _ASSET_IMAGE_MIME[target.suffix.lower()]
+        except OSError as e:                      # 被锁 / 刚被删
+            raise FileNotFoundError("unreadable") from e
+
+    # ── E20：历史缩略图 ────────────────────────────────────────
+    def _thumbs_enabled(self) -> bool:
+        try:
+            return bool(self._settings_raw().get("historyThumbs", True))
+        except Exception:
+            return False
+
+    def _thumb_candidates(self, stem: str) -> list[Path]:
+        """某条结果可能的缩略图路径（.jpg / .png 两种格式各一）。"""
+        d = self.output_dir() / THUMB_DIRNAME
+        return [d / f"{stem}.jpg", d / f"{stem}.png"]
+
+    def _thumb_existing(self, stem: str) -> Path | None:
+        for c in self._thumb_candidates(stem):
+            if c.is_file():
+                return c
+        return None
+
+    def _maybe_save_thumbnail(self, source: Path, out_path: Path) -> Path | None:
+        """给一份刚落盘的结果生成源图首页缩略图（.thumbs/<stem>.jpg|png）。
+
+        只对会进历史列表的 .md/.txt 做；设置 historyThumbs 关闭时删掉旧缩略图
+        （同名重跑的情况）。**任何失败都静默**（记一行日志），识别结果不受
+        影响。PDF 首页按引擎允许的最低 72 dpi 渲染（A4≈595×842 px，36 会被
+        `_normalize_dpi` 夹回 72）再缩到 ≤160；图片按 EXIF 转正。
+        """
+        if out_path.suffix.lower() not in (".md", ".txt"):
+            return None
+        stem = out_path.stem
+        old = self._thumb_existing(stem)
+        if not self._thumbs_enabled():
+            if old is not None:
+                try:
+                    old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return None
+        try:
+            from PIL import Image, ImageOps   # 懒导入：模块导入期不依赖 PIL
+            img = self._first_page_image(source)
+            if img is None:
+                return None
+            with img:
+                img = ImageOps.exif_transpose(img)      # 手机照片方向转正
+                has_alpha = (img.mode in ("RGBA", "LA")
+                             or (img.mode == "P" and "transparency" in img.info))
+                img = img.convert("RGBA" if has_alpha else "RGB")
+                img.thumbnail(THUMB_SIZE)
+                d = self.output_dir() / THUMB_DIRNAME
+                d.mkdir(parents=True, exist_ok=True)
+                ext = ".png" if has_alpha else ".jpg"
+                target = d / f"{stem}{ext}"
+                stale = d / f"{stem}{'.jpg' if ext == '.png' else '.png'}"
+                tmp = target.with_name(target.name + ".tmp")
+                if ext == ".png":
+                    img.save(tmp, "PNG")
+                else:
+                    img.save(tmp, "JPEG", quality=82, optimize=True)
+                os.replace(tmp, target)
+                try:
+                    stale.unlink(missing_ok=True)   # 同名旧缩略图换了格式
+                except OSError:
+                    pass
+                return target
+        except Exception as e:
+            log_warn(f"缩略图生成失败（{getattr(source, 'name', source)}）："
+                     f"{type(e).__name__}: {e}")
+            return None
+
+    @staticmethod
+    def _first_page_image(source: Path):
+        """源图首页：图片直接打开；PDF 首页低分辨率渲染（缺 pymupdf → None）。"""
+        source = Path(source)
+        if source.suffix.lower() == ".pdf":
+            from ocr_engine import OcrEngine
+            return OcrEngine.pdf_render_page(source, 1, dpi=72)
+        from PIL import Image
+        return Image.open(source)
+
+    def history_thumb(self, name: str) -> tuple[bytes, str] | None:
+        """历史条目的缩略图字节；没有 / 设置已关闭 → None（server 回 404）。"""
+        if not self._thumbs_enabled():
+            return None
+        p = self._history_path(name)
+        thumb = self._thumb_existing(p.stem)
+        if thumb is None:
+            return None
+        try:
+            data = thumb.read_bytes()
+        except OSError:
+            return None
+        return data, _ASSET_IMAGE_MIME.get(thumb.suffix.lower(), "image/jpeg")
 
     # ── Python 解释器切换（源码运行；issue #2）────────────────
     @staticmethod
@@ -1992,6 +2429,136 @@ class WebBackend:
             return {"ok": bool(path), "path": path or ""}
         except Exception as e:
             return {"ok": False, "path": "", "error": str(e)}
+
+    # ── E18：异步识别任务（POST /api/jobs → GET /api/jobs/{id}）───────────
+    # 给脚本/自动化用：HTTP 请求立刻返回 jobId，识别在后台线程跑，调用方轮询。
+    # 互斥语义与同步接口一致——同一时刻只有一个识别；已有任务（含另一个
+    # job）在跑时**不排队**，直接 BusyError（HTTP 409）。
+    def start_job(self, opts: dict) -> dict:
+        """登记并启动一个异步识别任务。返回 {"ok": True, "job": 摘要}。
+
+        opts 与 recognize() 同构（{paths, names, name, prompt, mode}），路径
+        校验由调用方（server）先做。忙时抛 BusyError（409），不排队。
+        """
+        with self._job_lock:
+            if self._job_running is not None or self.has_running_tasks():
+                raise BusyError(tr("err.busy"))
+            job_id = secrets.token_hex(6)
+            job = {"id": job_id, "name": str((opts or {}).get("name") or ""),
+                   "createdAt": time.time(), "startedAt": None,
+                   "finishedAt": None, "progress": {"pct": 0, "status": ""},
+                   "result": None, "error": None, "cancelRequested": False,
+                   "status": "running"}
+            self._jobs[job_id] = job
+            self._job_running = job_id
+        try:
+            threading.Thread(target=self._job_worker, args=(job_id, dict(opts or {})),
+                             name=f"ocr-job-{job_id}", daemon=True).start()
+        except BaseException:
+            # 线程都起不来（罕见：解释器正在关闭 / 资源耗尽）：不能把 _job_running
+            # 留在「永远在跑」，否则之后每个 POST /api/jobs 都 409 直到重启
+            with self._job_lock:
+                self._jobs.pop(job_id, None)
+                self._job_running = None
+            raise
+        return {"ok": True, "job": self.job_view(job, with_result=False)}
+
+    def _job_finish_locked(self, job: dict, status: str, error=None):
+        """在 _job_lock 内原子地收尾：状态、结束时间、_job_running 一起翻。"""
+        if job["status"] != "running":
+            return
+        job["status"] = status
+        job["error"] = error
+        job["finishedAt"] = time.time()
+        if self._job_running == job["id"]:
+            self._job_running = None
+
+    def _job_worker(self, job_id: str, opts: dict):
+        job = self._jobs.get(job_id)
+        if job is None:                                   # pragma: no cover
+            with self._job_lock:
+                if self._job_running == job_id:
+                    self._job_running = None
+            return
+        job["startedAt"] = time.time()
+
+        def _cb(pct, status):
+            job["progress"] = {"pct": pct, "status": status}
+            # 取消竞态：recognize() 进门会 clear() 共享的 cancel_event，若取消请求
+            # 落在那之前就会被吞掉。这里在每次进度回调时把「已请求取消」重新
+            # 置回去——引擎的第一次回调在首组推理之前，所以仍能免掉一次白跑。
+            if job.get("cancelRequested"):
+                self.cancel_event.set()
+            # 独立事件名：GUI 不订阅，进度条不会被后台任务「点亮」后忘掉收起
+            self._emit("job-progress", {"jobId": job_id, "pct": pct,
+                                        "status": status})
+        try:
+            res = self.recognize(opts, progress_cb=_cb)
+            job["result"] = res
+            with self._job_lock:
+                self._job_finish_locked(
+                    job, "cancelled" if res.get("cancelled") else "done")
+        except BaseException as e:                        # 409/护栏/推理错误/意外
+            with self._job_lock:
+                self._job_finish_locked(job, "error",
+                                        (str(e) or type(e).__name__)[:2000])
+        finally:
+            with self._job_lock:
+                self._job_finish_locked(job, "error", "worker exited")
+                self._evict_jobs_locked()
+
+    def _evict_jobs_locked(self):
+        """只保留最近 MAX_JOBS 个已结束任务（结果可能很大，必须有界）。"""
+        finished = sorted((j for j in self._jobs.values()
+                           if j["status"] != "running"),
+                          key=lambda j: j["finishedAt"] or 0)
+        if len(finished) > MAX_JOBS:
+            for j in finished[:-MAX_JOBS]:
+                self._jobs.pop(j["id"], None)
+
+    @staticmethod
+    def job_view(job: dict, with_result: bool = True) -> dict:
+        """任务的对外视图：摘要在前；with_result=False 时只报结果规模，不带正文。"""
+        out = {"id": job["id"], "status": job["status"], "name": job["name"],
+               "createdAt": job["createdAt"], "startedAt": job["startedAt"],
+               "finishedAt": job["finishedAt"], "progress": dict(job["progress"]),
+               "error": job["error"],
+               "cancelRequested": bool(job.get("cancelRequested"))}
+        res = job.get("result")
+        if isinstance(res, dict):
+            out["resultAvailable"] = True
+            out["pages"] = len(res.get("pages") or [])
+            out["outPath"] = res.get("outPath") or ""
+            if res.get("mode") == "batch":
+                out["done"] = res.get("done")
+                out["total"] = res.get("total")
+        else:
+            out["resultAvailable"] = False
+        if with_result:
+            out["result"] = res
+        return out
+
+    def get_job(self, job_id: str, with_result: bool = True) -> dict | None:
+        job = self._jobs.get(str(job_id or ""))
+        return self.job_view(job, with_result) if job else None
+
+    def list_jobs(self) -> list[dict]:
+        return [self.job_view(j, with_result=False)
+                for j in sorted(self._jobs.values(), key=lambda j: j["createdAt"])]
+
+    def cancel_job(self, job_id: str) -> bool:
+        """请求取消任务（与 GUI 的「取消」同一事件）；不存在/已结束 → False。
+
+        同时记下 cancelRequested：recognize() 进门会 clear() 共享事件，工作线程
+        的进度回调看到该标记会把事件重新置上（见 _job_worker._cb）。
+        """
+        with self._job_lock:
+            job = self._jobs.get(str(job_id or ""))
+            if job is None or job["status"] != "running":
+                return False
+            job["cancelRequested"] = True
+        self.cancel_event.set()
+        return True
 
     # 关窗确认（app_webview 的 closing 用）
     def cancel_all(self):

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -25,22 +26,31 @@ LF_SUFFIXES = {".py", ".js", ".css", ".html", ".json", ".md", ".txt",
                ".spec", ".toml", ".yml", ".yaml", ".cfg", ".ini", ".ps1"}
 LF_NAMES = {".gitignore", ".gitattributes", "LICENSE", "PYINSTALLER"}
 KEEP_CRLF = {".bat", ".cmd"}
-SKIP_DIRS = {".venv", "venv", "build", "dist", "node_modules", "__pycache__",
-             "models", "outputs", "logs", "_hf_cache", "runtime", "_work",
-             ".git"}
+# 与 tools/check.py 的 skip_dir 同口径：固定名单 + `*venv` / `build_*` / `dist_*`
+# 两类生成目录（build_venv 里第三方包的 CRLF 不是本仓的问题）
+SKIP_DIRS = {".git", ".venv", "venv", "build", "dist", "node_modules",
+             "__pycache__", "models", "outputs", "logs", "_hf_cache",
+             "runtime", "_work", "_internal",
+             ".ruff_cache", ".pytest_cache", ".mypy_cache", ".vscode"}
+
+
+def skip_dir(name: str) -> bool:
+    low = str(name or "").lower()
+    if low in SKIP_DIRS:
+        return True
+    return low.endswith("venv") or low.startswith(("build_", "dist_"))
 
 
 def candidates():
-    for p in sorted(ROOT.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(ROOT)
-        if any(part in SKIP_DIRS for part in rel.parts):
-            continue
-        if p.suffix.lower() in KEEP_CRLF:
-            continue
-        if p.suffix.lower() in LF_SUFFIXES or p.name in LF_NAMES:
-            yield p
+    """os.walk 目录层剪枝（不进入 build_venv/dist 等生成目录）。"""
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if not skip_dir(d))
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if p.suffix.lower() in KEEP_CRLF:
+                continue
+            if p.suffix.lower() in LF_SUFFIXES or p.name in LF_NAMES:
+                yield p
 
 
 def main(argv=None) -> int:

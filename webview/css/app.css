@@ -548,6 +548,11 @@ textarea.input { resize: vertical; min-height: 56px; font-size: 13px; line-heigh
   display: flex; align-items: baseline; gap: 12px; text-align: left;
   font: inherit; transition: border-color .12s, background .12s;
 }
+.history-item.has-thumb { align-items: center; }
+.history-item .hthumb {
+  flex: 0 0 auto; width: 40px; height: 40px; object-fit: cover;
+  border-radius: 6px; border: 1px solid var(--line); background: var(--bg);
+  color: transparent; }           /* 图片加载失败时 alt 为空，不留难看的占位字 */
 .history-item:hover { border-color: var(--accent); background: var(--accent-tint); }
 .history-item .hn { font-size: 13px; font-weight: 500; color: var(--ink);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

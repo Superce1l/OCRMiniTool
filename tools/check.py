@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import warnings as _warnings
@@ -32,8 +33,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SKIP_DIRS = {".venv", "venv", "build", "dist", "node_modules", "__pycache__",
-             "models", "outputs", "logs", "_hf_cache", "runtime", "_work"}
+# 不参与体检的目录。与 .gitignore 的口径对齐：运行时产物（models/outputs/
+# logs/runtime）、构建产物（build*/dist*/_internal）、各类 venv 与工具链缓存。
+SKIP_DIRS = {".git", ".venv", "venv", "build", "dist", "node_modules",
+             "__pycache__", "models", "outputs", "logs", "_hf_cache",
+             "runtime", "_work", "_internal",
+             ".ruff_cache", ".pytest_cache", ".mypy_cache", ".vscode"}
 BAT_OK_CRLF = {".bat", ".cmd"}
 
 errors: list[str] = []
@@ -48,14 +53,37 @@ def warn(msg: str):
     warnings.append(msg)
 
 
+def skip_dir(name: str) -> bool:
+    """目录是否整棵跳过（纯函数，便于单测）。
+
+    除固定名单外还按模式跳过两类**生成目录**（与 .gitignore 的 `build_*/`、
+    `dist_*/` 一致）：
+      • ``*venv``：build_venv / my_venv / .venv —— 第三方包不是本仓源码；
+      • ``build_*`` / ``dist_*``：组件化构建、瘦身包、发行目录的输出。
+    之前 build_venv/ 未被排除，体检把 site-packages 里 800+ 个 CRLF 文件
+    全报成告警，真实问题被淹没；而且 rglob 会先遍历再过滤，白走几千个文件。
+    """
+    low = str(name or "").lower()
+    if low in SKIP_DIRS:
+        return True
+    return low.endswith("venv") or low.startswith(("build_", "dist_"))
+
+
 def iter_files(suffixes: tuple[str, ...]):
-    for p in ROOT.rglob("*"):
-        if not p.is_file():
-            continue
-        if any(part in SKIP_DIRS for part in p.relative_to(ROOT).parts):
-            continue
-        if p.suffix.lower() in suffixes:
-            yield p
+    """按 os.walk 遍历，**在目录层直接剪枝**（不进入被跳过的目录）。
+
+    旧实现 ROOT.rglob("*") 会把 build_venv/dist 的上万个文件全部列出来再
+    逐个过滤；这里 dirnames 原地剔除，既不产生噪声也不浪费遍历时间。
+    """
+    suffixes = tuple(s.lower() for s in suffixes)
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if not skip_dir(d))
+        for name in sorted(filenames):
+            if name == "settings.json" and Path(dirpath) == ROOT:
+                continue            # 运行时用户数据，不参与体检（见 check_eol）
+            p = Path(dirpath) / name
+            if p.suffix.lower() in suffixes:
+                yield p
 
 
 def rel(p: Path) -> str:
@@ -229,8 +257,9 @@ def check_version():
         return
     ver = m.group(1)
     # 只统计"版本号用法"（v1.2.3 / 版本 1.2.3 / -v1.2.3-），避免把
-    # pythonnet==3.1.0 这类依赖版本当成应用版本误报
-    VER_USE_RE = re.compile(r"(?:^|[\s(（\[\-_,，]|版本\s*)v?(\d+\.\d+\.\d+)(?=[\s)\]）\-,，.]|$)")
+    # pythonnet==3.1.0 这类依赖版本当成应用版本误报。
+    # (?!\.\d)：排除 IPv4 字面量（127.0.0.1 的前三段会被误当成 127.0.0）。
+    VER_USE_RE = re.compile(r"(?:^|[\s(（\[\-_,，]|版本\s*)v?(\d+\.\d+\.\d+)(?!\.\d)(?=[\s)\]）\-,，.]|$)")
     # 历史锚点（"v1.3.1 起" / "v1.1.2 之前" / "历史版本 v1.0.0"）是合法的旧版本引用，
     # 不该被当成版本漂移
     HIST_RE = re.compile(r"起|之前|以前|以来|历史|旧版|自\s*v?\d")

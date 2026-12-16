@@ -102,6 +102,9 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "warn.pagesIgnored": "--pages 只对 PDF 生效，已忽略：{name}",
         "warn.noPageTokens": "当前引擎不支持 --max-page-tokens，已忽略",
         "warn.noDropHeaders": "当前引擎不支持 --drop-headers，已忽略",
+        "warn.noExtractImages": "当前引擎不支持 --extract-images，已忽略",
+        "warn.imagesIgnored": "--extract-images 需要 --format md 且落盘（--out），本次忽略",
+        "info.imagesOk": "    图片 {n} 张 → {dir}/",
         "warn.chunk": "引擎不支持 --max-merged-pages，已在 CLI 侧按 {n} 页/次分块",
         "warn.shortPages": "模型返回 {got} 页，期望 {want} 页（可能截断）",
         "info.loading": "加载模型（device={device}）…",
@@ -152,6 +155,9 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "warn.pagesIgnored": "--pages only applies to PDF, ignored: {name}",
         "warn.noPageTokens": "current engine has no --max-page-tokens; ignored",
         "warn.noDropHeaders": "current engine has no --drop-headers; ignored",
+        "warn.noExtractImages": "current engine has no --extract-images; ignored",
+        "warn.imagesIgnored": "--extract-images needs --format md with files written (--out); ignored",
+        "info.imagesOk": "    images: {n} → {dir}/",
         "warn.chunk": "engine lacks --max-merged-pages; chunking in CLI at {n} page(s)/call",
         "warn.shortPages": "model returned {got} page(s), expected {want} (possibly truncated)",
         "info.loading": "loading model (device={device})…",
@@ -286,10 +292,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="每次请求最多合并多少页（引擎不支持时 CLI 侧分块）")
     ap.add_argument("--crop-mode", choices=("auto", "gundam", "base"), default=None,
                     help="切片策略：缺省=沿用引擎旧行为（单页 gundam/多页 base）；"
-                         "显式 auto=按长宽比（长截图 h/w>3 → base，其余 gundam）；"
+                         "auto=同缺省（上游语义：单页 gundam、多页 base）；"
                          "gundam=强制切片；base=整页")
     ap.add_argument("--drop-headers", action="store_true",
                     help="丢弃页眉/页脚/页码块（引擎支持时透传）")
+    ap.add_argument("--extract-images", action="store_true",
+                    help="把图片/图表区域按版面框裁成 PNG 存到 <结果名>_assets/，"
+                         "Markdown 里的「图片区域」占位符换成链接（仅 --format md 落盘；"
+                         "引擎支持时生效）")
     ap.add_argument("--pages", default="", help='PDF 页范围，如 "1-3,5,10-"（仅 PDF）')
     ap.add_argument("--version", action="store_true", help="打印版本号后退出")
     sub = ap.add_subparsers(dest="cmd", metavar="command")
@@ -537,14 +547,19 @@ def _merge_page_results(parts: list[tuple[dict, list[tuple[int, Path]]]],
 
 
 def _recognize_file(engine, path: Path, args, caps: set[str], lang: str,
-                    tmp_root: Path) -> dict:
-    """识别单个输入文件，返回 {source, pages:[{page,markdown}], elapsed, …}。"""
+                    tmp_root: Path, image_sink=None) -> dict:
+    """识别单个输入文件，返回 {source, pages:[{page,markdown}], elapsed, …}。
+
+    image_sink（E15）：给了就透传给引擎（capability 探测由调用方做），各段结果
+    的 images 记录合并到 merged["images"]。"""
     t0 = time.time()
     infer_kwargs = {"prompt": args.prompt or ""}
+    if image_sink is not None:
+        infer_kwargs["image_sink"] = image_sink
     # crop_mode 口径（与引擎 _resolve_crop_mode 一致）：
     #   不给（None）= 沿用旧行为（单图 gundam / 多页 base）；
-    #   给了（"auto"/"gundam"/"base"）= **原样传字符串**——"auto" 由引擎按
-    #   长宽比决定（长截图 h/w>3 → base，其余 gundam），不能塌缩成 None。
+    #   给了（"auto"/"gundam"/"base"）= **原样传字符串**，由引擎解释
+    #   （"auto" 与旧行为等价，不能塌缩成 None，否则语义漂移）。
     if args.crop_mode and "crop_mode" in caps:
         infer_kwargs["crop_mode"] = str(args.crop_mode)
     if args.max_page_tokens and "max_page_tokens" in caps:
@@ -587,7 +602,30 @@ def _recognize_file(engine, path: Path, args, caps: set[str], lang: str,
     merged["elapsed"] = float(merged.get("elapsed") or (time.time() - t0))
     merged.setdefault("outPath", None)
     merged["error"] = None
+    # E15：各段（分组/分块）的图片提取记录按页序拼起来
+    images = []
+    for res, _chunk in parts:
+        for rec in res.get("images") or []:
+            if isinstance(rec, dict):
+                images.append(dict(rec))
+    merged["images"] = images
     return merged
+
+
+def _make_asset_sink(target: Path):
+    """E15：给将要落盘的 Markdown（target）配一个图片落盘 sink（与 GUI 同一规则：
+    `<stem>_assets/page{p}_img{k}.png`）。懒导入 webview_backend 的 AssetSink。"""
+    from webview_backend import AssetSink
+    return AssetSink(target.parent, target.stem)
+
+
+def _reserve_md_target(out_dir: Path, source: Path) -> Path:
+    """E15：为 Markdown 结果预留目标路径——同名递增，**同时避开已存在的
+    `<stem>_assets/`**（与 GUI 的 reserve_asset_stem 同一份实现；资源目录名是
+    有损映射，只看 .md 会让两份结果共用一个图片目录）。"""
+    from webview_backend import reserve_asset_stem
+    stem = reserve_asset_stem(out_dir, _sanitize_stem(source.stem), "md")
+    return Path(out_dir) / f"{stem}.md"
 
 
 # 结果 → 落盘文本
@@ -665,11 +703,15 @@ def _write_office(target: Path, fmt: str, blocks: list, name: str) -> Path:
     return target
 
 
-def _write_output(out_dir: Path, source: Path, fmt: str, result: dict) -> Path:
-    """每份结果落盘（--out 目录；md/txt/json 三选一）。返回实际路径。"""
+def _write_output(out_dir: Path, source: Path, fmt: str, result: dict,
+                  target: Path | None = None) -> Path:
+    """每份结果落盘（--out 目录；md/txt/json 三选一）。返回实际路径。
+
+    target（E15）：调用方已预留的目标路径（图片链接里的目录名由它推出）；
+    不给时按 source 同名递增。"""
     stem = _sanitize_stem(source.stem)
     ext = {"md": ".md", "txt": ".txt", "json": ".json"}.get(fmt, ".md")
-    target = _unique_path(Path(out_dir) / f"{stem}{ext}")
+    target = target or _unique_path(Path(out_dir) / f"{stem}{ext}")
     if fmt == "json":
         payload = _json_item(result)
         target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
@@ -724,6 +766,7 @@ def _json_item(result: dict) -> dict:
         "source": result.get("source", ""),
         "pages": result.get("pages") or [],
         "blocks": _json_blocks(result),
+        "images": list(result.get("images") or []),
         "elapsed": round(float(result.get("elapsed") or 0.0), 3),
         "truncated": bool(result.get("truncated")),
         "pagesMismatch": bool(result.get("pagesMismatch")),
@@ -898,6 +941,14 @@ def main(argv: list[str] | None = None, engine_factory=None) -> int:
     chunk_host_side = bool(args.max_merged_pages) and "max_merged_pages" not in caps
     if chunk_host_side:
         _note(_msg(lang, "warn.chunk", n=args.max_merged_pages), quiet=args.quiet)
+    # E15：图片区域提取只在「md 落盘」时有意义；引擎不认识 image_sink 则忽略
+    want_images = bool(args.extract_images)
+    if want_images and (fmt != "md" or not write_files):
+        _note(_msg(lang, "warn.imagesIgnored"), quiet=args.quiet)
+        want_images = False
+    if want_images and "image_sink" not in caps:
+        _note(_msg(lang, "warn.noExtractImages"), quiet=args.quiet)
+        want_images = False
 
     # ── 逐文件识别 ───────────────────────────────────────────
     results: list[dict] = []
@@ -914,8 +965,13 @@ def main(argv: list[str] | None = None, engine_factory=None) -> int:
                 continue
             _note(_msg(lang, "info.fileStart", i=i, n=len(files), name=path.name),
                   quiet=args.quiet)
+            sink = target = None
+            if want_images:
+                target = _reserve_md_target(out_dir, path)
+                sink = _make_asset_sink(target)
             try:
-                res = _recognize_file(engine, path, args, caps, lang, tmp_root)
+                res = _recognize_file(engine, path, args, caps, lang, tmp_root,
+                                      image_sink=sink)
                 if res.get("pagesMismatch"):
                     _note(_msg(lang, "warn.shortPages",
                                got=len(res.get("pages") or []),
@@ -966,7 +1022,10 @@ def main(argv: list[str] | None = None, engine_factory=None) -> int:
                         res["savedFormat"] = fmt
                     else:
                         res["outPath"] = str(
-                            _write_output(out_dir, path, fmt, res))
+                            _write_output(out_dir, path, fmt, res, target=target))
+                if sink is not None and res.get("images") and not args.json:
+                    _out(_msg(lang, "info.imagesOk", n=len(res["images"]),
+                              dir=sink.dir.name))
                 results.append(res)
                 if not args.json:
                     if fmt == "pdf":
@@ -982,8 +1041,12 @@ def main(argv: list[str] | None = None, engine_factory=None) -> int:
                                   pages=len(res.get("pages") or []),
                                   secs=float(res.get("elapsed") or 0.0)))
             except KeyboardInterrupt:
+                if sink is not None:
+                    sink.rollback()                  # Ctrl+C 也不留无主图片
                 raise
-            except Exception as e:
+            except BaseException as e:
+                if sink is not None:
+                    sink.rollback()                  # E15：失败不留无主图片
                 msg = _msg(lang, "err.recognizeFailed", name=path.name, err=e)
                 results.append({"source": str(path), "pages": [], "elapsed": 0.0,
                                 "truncated": False, "pagesMismatch": False,

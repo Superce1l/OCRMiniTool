@@ -27,6 +27,40 @@ from webview_server import WebViewServer
 APP_NAME = "OCR MiniTool"     # main() 里按 settings.json 的 lang 经 i18n 重设
 WIN_W, WIN_H = 1024, 720
 MIN_W, MIN_H = 900, 640
+PORT_ENV = "OCRMT_PORT"       # 固定端口的另一来源（给不便改快捷方式的场景）
+
+
+def parse_port(argv=None, env=None) -> int:
+    """本机 HTTP 端口（E18）：`--port N` / `--port=N` > 环境变量 OCRMT_PORT > 0。
+
+    0 = 随机端口（旧行为，默认）。取值必须落在 0..65535；非法/越界 → 0 并打一行
+    提示——端口参数是给第三方集成用的便利，绝不能因为它让应用起不来。
+    固定端口被别的进程占用时 WebViewServer.start() 会退回随机端口（见那里）。
+    纯函数：argv/env 都可注入，便于单测。
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    environ = os.environ if env is None else env
+    raw, i = "", 0
+    while i < len(argv):
+        a = str(argv[i])
+        if a == "--port" and i + 1 < len(argv):
+            raw, i = str(argv[i + 1]), i + 2
+            continue
+        if a.startswith("--port="):
+            raw = a[len("--port="):].strip()
+        i += 1
+    raw = raw.strip() or str(environ.get(PORT_ENV, "") or "").strip()
+    if not raw:
+        return 0
+    try:
+        n = int(raw, 10)
+    except ValueError:
+        print(f"[OCR MiniTool] 端口参数无效：{raw!r}（应为 0..65535 的整数），改用随机端口")
+        return 0
+    if 0 <= n <= 65535:
+        return n
+    print(f"[OCR MiniTool] 端口超出范围：{n}（应为 0..65535），改用随机端口")
+    return 0
 
 
 def _log(level: str, msg: str) -> None:
@@ -497,8 +531,12 @@ def main():
     setup_kill_on_close_job()
     set_app_user_model_id()
 
-    srv = WebViewServer(host="127.0.0.1", port=0)
+    # E18：--port / OCRMT_PORT 固定端口（0 = 随机，旧行为）
+    port = parse_port()
+    srv = WebViewServer(host="127.0.0.1", port=port)
     srv.start()
+    if port and srv.port != port:
+        _log("warn", f"请求的端口 {port} 不可用，实际使用 {srv.port}")
     _BACKEND_REF[0] = srv.backend
     _log("info", f"服务已启动：{srv.url}")
 

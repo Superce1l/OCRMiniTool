@@ -4,7 +4,8 @@
 A1：`_infer` 传 return_dict=True，把 finish_reason / num_pages_out /
     expected_pages / prefill_time / time 收敛成中性字段回给 recognize()，
     并写 applog；模型若只返回 str（旧实现/桩）必须完全兼容、且绝不误报截断。
-A7：PDF 光栅化 dpi 从 recognize 透传到 pdf_to_images；不传时仍是 200（旧行为）。
+A7：PDF 光栅化 dpi 从 recognize 透传到页渲染（A8 起：pdf_render_page 内存渲染）；
+    不传时仍是 200（旧行为）。
 
 字段名依据模型源码 models/Unlimited-OCR-2/modeling_unlimitedocr.py：
   infer(return_dict=True) → res（_uocr_generate 的返回 dict + prompt），键为
@@ -193,20 +194,34 @@ class RecognizeMetricsTest(unittest.TestCase):
 
 
 class PdfDpiTest(RecognizeMetricsTest):
-    """A7：dpi 从 recognize 透传到 pdf_to_images，默认值不变。"""
+    """A7：dpi 从 recognize 透传到 PDF 页渲染，默认值不变。
+
+    A8（第七批）起 recognize 不再写临时 PNG：PDF 先由 pdf_page_list 展开成
+    _PageSource（path + 原页号 + dpi），进推理前由 _render_pages 渲染成**内存
+    图像**。这里打桩 _render_pages 记录每页拿到的 dpi（真实像素与落盘 PNG 的
+    等价性见 tests/test_pdf_inmemory.py）。"""
 
     def setUp(self):
         super().setUp()
         self.seen = []
+        self.page_specs = []
         outer = self
 
-        def fake_pdf(self_engine, pdf_path, dpi=200, out_dir=None):
-            outer.seen.append({"dpi": dpi, "out_dir": Path(out_dir) if out_dir else None})
-            # 返回一个不存在的路径即可：假模型不读文件
-            return [Path(out_dir) / "p1.png"] if out_dir else [pdf_path]
+        def fake_render_pages(self_engine, group):
+            from PIL import Image
+            for src in group:
+                outer.seen.append({"dpi": src.dpi, "page": src.page_no,
+                                   "path": src.path, "is_pdf": src.is_pdf_page})
+            return [Image.new("RGB", (8, 6), "white") if s.is_pdf_page else s.path
+                    for s in group]
 
-        self._patcher = mock.patch.object(ocr_engine.OcrEngine, "pdf_to_images",
-                                          new=fake_pdf)
+        def fake_pages(self_engine, pdf_path, page_range=""):
+            outer.page_specs.append(page_range)
+            return [1]
+
+        self._patcher = mock.patch.multiple(
+            ocr_engine.OcrEngine, _render_pages=fake_render_pages,
+            pdf_page_list=fake_pages)
         self._patcher.start()
         self.addCleanup(self._patcher.stop)
 
@@ -228,12 +243,35 @@ class PdfDpiTest(RecognizeMetricsTest):
             eng.recognize([Path("doc.pdf")], dpi=given)
             self.assertEqual(self.seen[0]["dpi"], expected, f"dpi={given!r}")
 
-    def test_temp_dir_cleaned_after_pdf(self):
+    def test_page_range_reaches_page_list(self):
+        """页范围原样交给 pdf_page_list（A8 的新接缝，语义与旧 pdf_to_images 一致）。"""
+        eng = self._engine(_dict_reply())
+        eng.recognize([Path("doc.pdf")], page_range="2-4")
+        self.assertEqual(self.page_specs, ["2-4"])
+
+    def test_no_temp_files_for_pdf(self):
+        """A8：PDF 不再落临时 PNG——识别期间不得创建任何临时目录。"""
+        eng = self._engine(_dict_reply())
+        with mock.patch("tempfile.mkdtemp",
+                        side_effect=AssertionError("A8：PDF 不应再写临时文件")):
+            out = eng.recognize([Path("doc.pdf")])
+        self.assertEqual(out["pages"], ["正文"])
+
+    def test_model_receives_in_memory_page_for_pdf(self):
+        """PDF 页以 PIL.Image 传给模型；图片文件仍传路径字符串（行为不变）。"""
+        from PIL import Image
         eng = self._engine(_dict_reply())
         eng.recognize([Path("doc.pdf")])
-        tmp = self.seen[0]["out_dir"]
-        self.assertIsNotNone(tmp)
-        self.assertFalse(tmp.exists(), "PDF 临时目录必须在识别后清理")
+        self.assertIsInstance(eng.model.calls[0]["image_file"][0], Image.Image)
+        eng.recognize([Path("p1.png")])
+        self.assertEqual(eng.model.calls[1]["image_file"], ["p1.png"])
+
+    def test_image_sources_carry_no_dpi(self):
+        """图片文件不是 PDF 页：_PageSource 只带路径（模型自己打开）。"""
+        eng = self._engine(_dict_reply())
+        eng.recognize([Path("p1.png")])
+        self.assertEqual(self.seen[0]["is_pdf"], False)
+        self.assertIsNone(self.seen[0]["dpi"])
 
 
 class NormalizeDpiUnitTest(unittest.TestCase):

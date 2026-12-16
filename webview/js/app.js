@@ -791,12 +791,28 @@ function mdToHtml(md) {
     return !INLINE_SCHEME_RE.test(v);   // 无 scheme ⇒ 相对路径/锚点
   };
 
+  // E15：结果里的图片是「相对输出目录」的链接（<stem>_assets/page1_img1.png），
+  // 页面本身从站点根加载，直接写相对路径会 404。预览时改走后端路由读取；
+  // 只改 <img src>，原文（复制/保存/Markdown 视图）里的相对链接保持不变。
+  const previewImageUrl = src => {
+    const v = String(src || "").trim();
+    // typeof 保护：tools/frontend_sanitize_check.js 会把本函数抽到 Node 里单跑（无 API）
+    if (!v || typeof API === "undefined" || API.mode !== "web") return "";
+    if (INLINE_SCHEME_RE.test(v) || v.startsWith("/") || v.startsWith("#")) return "";
+    return "/api/output-asset?path=" + encodeURIComponent(v);
+  };
+
   const inline = s => escapeHtml(s)
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
-    .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (m0, alt, src) =>
-      isSafeUrl(src, true) ? `<img alt="${alt}" src="${src}">` : "")
+    .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (m0, alt, rawSrc) => {
+      // <dest> 尖括号包裹的链接目标：escapeHtml 已把尖括号变成实体，这里剥掉
+      const src = rawSrc.replace(/^&(?:lt|#60|#x3c);|&(?:gt|#62|#x3e);$/gi, "");
+      if (!isSafeUrl(src, true)) return "";
+      const url = previewImageUrl(src);
+      return `<img alt="${alt}" src="${url || src}"${url ? ' loading="lazy" referrerpolicy="no-referrer"' : ""}>`;
+    })
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (m0, txt, href) =>
       isSafeUrl(href, false)
         ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${txt}</a>`
@@ -923,6 +939,12 @@ function resultMetaText(r) {
 function updateResultMeta() {
   const r = state.lastResult;
   if (r) $("#result-meta").textContent = resultMetaText(r);
+  // E15：提取到图片时在标题行给一个数量徽标（没有则隐藏）
+  const chip = $("#result-images");
+  if (!chip) return;
+  const n = (r && Array.isArray(r.images)) ? r.images.length : 0;
+  chip.hidden = !n;
+  if (n) chip.textContent = t("result.imagesCount", { n });
 }
 function updateEditedChip() {
   const chip = $("#result-edited");
@@ -1529,9 +1551,13 @@ async function refreshHistory() {
   head.hidden = false; list.hidden = false;
   list.innerHTML = items.map(it => {
     const when = fmtDateTime(it.mtime);
+    // E20：后端有缩略图才画（thumb 由 /api/history 列表给出；mock 模式没有）
+    const thumb = it.thumb && API.mode === "web"
+      ? `<img class="hthumb" alt="" loading="lazy" decoding="async" src="/api/history-thumb?name=${encodeURIComponent(it.name)}">`
+      : "";
     return `
-    <button class="history-item" data-name="${escapeHtml(it.name)}">
-      <span class="hn">${escapeHtml(it.name)}</span>
+    <button class="history-item${thumb ? " has-thumb" : ""}" data-name="${escapeHtml(it.name)}">
+      ${thumb}<span class="hn">${escapeHtml(it.name)}</span>
       <span class="hm"${when ? ` title="${escapeHtml(when)}"` : ""}>${escapeHtml(fmtSize(it.size))}${when ? " · " + escapeHtml(when) : ""}</span>
       <span class="hx" data-del="${escapeHtml(it.name)}" role="button" aria-label="${escapeHtml(t("history.delete"))}" tabindex="0">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
@@ -1924,6 +1950,9 @@ function fillSettings(s) {
   setTextSetting(s, "pdfPageRange", "#set-pdf-pages");
   setBoolSetting(s, "joinLines", "#set-join-lines");
   setBoolSetting(s, "cjkSpacing", "#set-cjk-spacing");
+  // 第七批（E15/E20）：图片区域提取 + 历史缩略图
+  setBoolSetting(s, "extractImages", "#set-extract-images");
+  setBoolSetting(s, "historyThumbs", "#set-history-thumbs");
   renderPythonSettings(s);
   applyTheme(s.theme || "light");
   applyScale(s.scale || 100);
@@ -2035,6 +2064,14 @@ $("#set-join-lines").addEventListener("change", () => {
 });
 $("#set-cjk-spacing").addEventListener("change", () => {
   pushSettings({ cjkSpacing: $("#set-cjk-spacing").checked });
+});
+// 第七批（E15/E20）：两个开关与其它布尔设置同一口径
+$("#set-extract-images").addEventListener("change", () => {
+  pushSettings({ extractImages: $("#set-extract-images").checked });
+});
+$("#set-history-thumbs").addEventListener("change", () => {
+  pushSettings({ historyThumbs: $("#set-history-thumbs").checked });
+  refreshHistory();     // 关掉后列表里的缩略图应立即消失
 });
 
 /* E19：输出目录。边打字边发会反复触发后端校验（相对路径/不可写会拒绝），

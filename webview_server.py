@@ -22,7 +22,15 @@ Host/Origin 校验挡 DNS rebinding / 跨站 POST。
   POST /api/scan-dir        → 列目录下的可识别文件（只回路径，不回传内容）
   POST /api/export-pdf      → 把最近一次 PDF 识别结果导出为可搜索 PDF（E8）
   POST /api/export-office   → 把最近一次识别结果导出为 docx/xlsx（E9/E10，
-                              字节随响应返回，不写盘）
+                               字节随响应返回，不写盘）
+  POST /api/jobs             → 异步识别（E18）：JSON {paths,…} → {ok, job}，
+                               后台线程跑；忙时 409 不排队
+  GET  /api/jobs             → 任务列表（摘要）
+  GET  /api/jobs/{id}        → 任务状态/结果（轮询）
+  POST /api/jobs/{id}/cancel → 取消任务
+  GET  /api/openapi.json     → OpenAPI 3.0 文档（openapi_schema.py）
+  GET  /api/output-asset     → 结果里引用的提取图片（E15；?path=相对输出目录）
+  GET  /api/history-thumb    → 历史缩略图（E20；?name=历史文件名）
   POST /api/cancel          → 请求取消当前任务
   POST /api/history-read    → 读取一条历史结果的文本
   POST /api/history-delete  → 删除一条历史结果（移入回收站）
@@ -35,6 +43,7 @@ Host/Origin 校验挡 DNS rebinding / 跨站 POST。
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import queue
@@ -47,10 +56,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from applog import log_error, log_info, log_warn
 from i18n import tr
+from openapi_schema import build_openapi
+from version import APP_VERSION
 from webview_backend import WebBackend, normalize_recognize_paths
 
 # SSE keepalive 周期（秒）。同时是"客户端已断开"的检测粒度：写已关连接在
@@ -333,12 +344,34 @@ class _QuietServer(ThreadingHTTPServer):
     """
 
     daemon_threads = True
+    # E18：Windows 上 SO_REUSEADDR 允许**第二个进程**绑到同一个已在监听的端口
+    # （只要对方也设了它，bind 直接成功而不是报 10048/10013）——固定端口下若残留
+    # 一个旧实例，新实例会静默绑上并驱动旧后端，`--port` 的「被占 → 回退随机
+    # 端口」永远不触发（评审实测）。随机端口 0 不需要复用；本程序只在 Windows
+    # 上跑，关掉它没有 POSIX 上 TIME_WAIT 的副作用。
+    allow_reuse_address = False
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionError, TimeoutError)):
             return
         super().handle_error(request, client_address)
+
+
+def _is_port_busy_error(exc: BaseException) -> bool:
+    """绑定失败是否属于「端口已被占用」（E18：固定端口回退随机端口的判据）。
+
+    Windows 上同一件事有三种面孔：WSAEADDRINUSE(10048)、WSAEACCES(10013，
+    对方套接字带独占语义时出现)，且 Python 把 10013 映射成 errno=13(EACCES)
+    + winerror=10013 的 PermissionError。POSIX 只有 EADDRINUSE。
+    """
+    winerr = getattr(exc, "winerror", None)
+    if winerr in (10048, 10013):
+        return True
+    codes = {errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)}
+    if sys.platform == "win32":
+        codes |= {errno.EACCES, getattr(errno, "WSAEACCES", None)}
+    return getattr(exc, "errno", None) in codes
 
 
 class WebViewServer:
@@ -466,8 +499,17 @@ class WebViewServer:
                 return True
 
             # ── GET ───────────────────────────────────────────
+            def _path(self):
+                """请求行里的路径；非法 request-target（如 `//[`）→ None（回 400）。"""
+                try:
+                    return urlparse(self.path).path
+                except ValueError:
+                    return None
+
             def do_GET(self):
-                path = urlparse(self.path).path
+                path = self._path()
+                if path is None:
+                    return self._err(400, "bad request target")
                 if (path.startswith("/api/") or path == "/health") and not self._check_host():
                     return
                 try:
@@ -485,6 +527,40 @@ class WebViewServer:
                         self.close_connection = True
                         return
 
+            def _query(self) -> dict:
+                """?a=b → {"a": "b"}（只取每个参数的第一个值）。"""
+                try:
+                    qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                    return {k: v[0] for k, v in qs.items() if v}
+                except Exception:
+                    return {}
+
+            def _bytes(self, data: bytes, ctype: str):
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _serve_binary(self, getter, *args):
+                """getter(*args) -> (bytes, mime)；文件不存在/读不了/越界 → 404。
+
+                只认 (bytes, mime)：getter 返回 None 或抛 FileNotFoundError /
+                OSError（文件被锁、刚被删）/ RuntimeError（3.12 的 resolve() 遇到
+                符号链接环）/ ValueError（嵌了 NUL）都按「没有」处理——这是用户
+                点一下就会触发的读路径，不该冒 500 和 ERROR 日志。
+                """
+                try:
+                    got = getter(*args)
+                except (FileNotFoundError, OSError, RuntimeError, ValueError):
+                    got = None
+                if not got:
+                    self._drain_body()
+                    return self._err(404, "not found")
+                data, ctype = got
+                return self._bytes(data, ctype)
+
             def _route_get(self, path: str):
                 if path == "/health":
                     return self._json({"status": "ok",
@@ -499,13 +575,37 @@ class WebViewServer:
                     return self._json(server.backend.list_history())
                 if path == "/api/events":
                     return self._sse()
+                # E18：OpenAPI 文档（手写静态 schema，见 openapi_schema.py）
+                if path == "/api/openapi.json":
+                    return self._json(build_openapi(APP_VERSION))
+                # E18：异步任务
+                if path == "/api/jobs":
+                    return self._json({"jobs": server.backend.list_jobs()})
+                if path.startswith("/api/jobs/"):
+                    job_id = path[len("/api/jobs/"):]
+                    if not job_id or "/" in job_id:
+                        return self._err(404, tr("err.noJob"))
+                    view = server.backend.get_job(job_id)
+                    if view is None:
+                        return self._err(404, tr("err.noJob"))
+                    return self._json(view)
+                # E15：结果里引用的提取图片（GUI 预览）
+                if path == "/api/output-asset":
+                    return self._serve_binary(server.backend.read_output_asset,
+                                              self._query().get("path", ""))
+                # E20：历史缩略图
+                if path == "/api/history-thumb":
+                    return self._serve_binary(server.backend.history_thumb,
+                                              self._query().get("name", ""))
                 if path.startswith("/api/"):
                     return self._err(404, "unknown api")
                 return self._static(path)
 
             # ── POST ──────────────────────────────────────────
             def do_POST(self):
-                path = urlparse(self.path).path
+                path = self._path()
+                if path is None:
+                    return self._err(400, "bad request target")
                 if not self._check_host():
                     return
                 try:
@@ -527,6 +627,16 @@ class WebViewServer:
                         return self._json(server.backend.start_load())
                     if path == "/api/recognize":
                         return self._recognize()
+                    # E18：异步识别任务（JSON 直读路径；不收 multipart）
+                    if path == "/api/jobs":
+                        return self._start_job()
+                    if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                        job_id = path[len("/api/jobs/"):-len("/cancel")]
+                        self._read_json_body()
+                        if not job_id or "/" in job_id or \
+                                not server.backend.cancel_job(job_id):
+                            return self._err(404, tr("err.noJob"))
+                        return self._json({"ok": True})
                     if path == "/api/cancel":
                         return self._json({"ok": server.backend.cancel()})
                     if path == "/api/history-read":
@@ -753,6 +863,30 @@ class WebViewServer:
                 finally:
                     shutil.rmtree(tmp_dir, ignore_errors=True)
 
+            def _start_job(self):
+                """E18：`{"paths":[…], "prompt", "name", "mode"}` → `{ok, job}`。
+
+                与 _recognize_paths 同一套路径校验（只收 JSON 直读；上传文件要
+                落临时目录、任务结束时再清理，故意不支持——需要上传就走同步
+                接口）。忙时由 start_job 抛 BusyError → 上层统一回 409。
+                """
+                body = self._read_json_body()
+                paths, bad = normalize_recognize_paths(body.get("paths"))
+                if bad is not None:
+                    return self._json(bad, 400)
+                opts = {
+                    "paths": [str(p) for p in paths],
+                    "names": [p.name for p in paths],
+                    "name": str(body.get("name") or "").strip()
+                    or (paths[0].stem if len(paths) == 1
+                        else f"{paths[0].stem} 等{len(paths)}个"),
+                    "prompt": body.get("prompt", ""),
+                    "mode": (body.get("mode") or "").strip(),
+                }
+                if opts["mode"] not in ("merged", "batch", ""):
+                    return self._err(400, "mode must be merged or batch")
+                return self._json(server.backend.start_job(opts))
+
             def _recognize_paths(self):
                 """`{"paths": [...]}` 直读：不复制文件，校验后直接用原路径识别。"""
                 body = self._read_json_body()
@@ -786,7 +920,19 @@ class WebViewServer:
                         log_error(f"识别失败：{primary_name}", exc=e)
                     return self._err(code, head, logged=code == 400)
 
-        self._httpd = _QuietServer((self.host, self._want_port), _Handler)
+        # --port 是给第三方集成用的「尽量固定」：固定端口被占时不该让应用起
+        # 不来——日志记一行并退回随机端口（调用方从状态/打印里拿真实端口）。
+        # Windows 上「端口被占」有两种 errno：10048（WSAEADDRINUSE）与
+        # 10013（WSAEACCES，对方套接字带独占语义时出现），两者都按「被占」处理。
+        # 随机端口（0）绑定失败则照常抛出。
+        try:
+            self._httpd = _QuietServer((self.host, self._want_port), _Handler)
+        except OSError as e:
+            if _is_port_busy_error(e) and self._want_port:
+                log_warn(f"端口 {self._want_port} 已被占用，改用随机端口")
+                self._httpd = _QuietServer((self.host, 0), _Handler)
+            else:
+                raise
         self.port = self._httpd.server_address[1]
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()

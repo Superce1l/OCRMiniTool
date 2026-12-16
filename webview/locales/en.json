@@ -332,5 +332,12 @@
   "msg.retryNoSource": "Failed files are no longer in the list; cannot retry (they may have been removed)",
   "msg.batchErrorTitle": "Failure details",
   "prog.reading": "Reading files…",
-  "err.envSwitchNeedsRestart": "Switching the inference-engine component requires restarting the app (the current process already loaded the old DLLs, which cannot be overwritten). Quit the app, reopen it, then download the other flavor."
+  "err.envSwitchNeedsRestart": "Switching the inference-engine component requires restarting the app (the current process already loaded the old DLLs, which cannot be overwritten). Quit the app, reopen it, then download the other flavor.",
+  "err.pdfOpenFailed": "Cannot open PDF: {name} ({err})",
+  "err.noJob": "Job not found or already finished",
+  "set.extractImages": "Extract images",
+  "set.extractImagesDesc": "Crop picture / figure / chart regions out of the page into a <name>_assets folder and link them in the Markdown (Markdown output only)",
+  "set.historyThumbs": "Thumbnails in recent results",
+  "set.historyThumbsDesc": "Save a small preview of the source page (outputs/.thumbs) and show it next to each result in the list.",
+  "result.imagesCount": "{n} image(s)"
 }

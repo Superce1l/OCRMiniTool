@@ -15,6 +15,9 @@
 识别：model.infer() 单入口——传文件列表即「多页合并解析」（一次请求带跨页
 上下文，输出按 <PAGE> 分页）；传单图默认 gundam 动态切片。取消在解码过程中
 逐 token 生效；视觉编码/prefill 的单次前向内部不可中断（单页可达数十秒）。
+PDF 页在**进入该组推理前**才光栅化成内存图像（A8：不写临时 PNG，内存只与本组
+页数相关）；开启图片区域提取时（E15，image_sink），按布局块的 bbox 裁出
+图片/图表交给调用方落盘，并把 Markdown 里的「图片区域」占位符换成链接。
 每次推理的 prefill/decode 耗时、token 数、finish_reason 记入 applog 的 OCR
 通道，并作为中性字段回给 recognize()（truncated / pagesMismatch / infer）。
 """
@@ -30,8 +33,8 @@ from pathlib import Path
 
 from downloader import RUNTIME_DIR, installed_torch_info, quick_check
 from i18n import tr
-from ocr_postprocess import (PAGE_SPLIT_RE, build_document,
-                            to_gui_markdown_with_stats)
+from ocr_postprocess import (IMAGE_LABELS, PAGE_SPLIT_RE, build_document,
+                             to_gui_markdown_with_stats)
 from page_range import parse_pages as _parse_page_spec
 
 DEFAULT_PROMPT = "Multi page parsing."   # 上游 vLLM 部署的默认指令
@@ -653,6 +656,235 @@ def _dtype_bridge_cls():
     return _BRIDGE_CLS
 
 
+# ── PDF 页来源 / 内存渲染（A8）与图片区域裁剪（E15）─────────────────
+class _PageSource:
+    """recognize() 里「一页输入」的来源。
+
+    图片 → 只有 path（仍由模型自己打开文件，行为与旧版一致）；
+    PDF  → path + page_no（1-based 原页号）+ dpi，**延迟到该组进入推理前**
+    才光栅化成内存图像：内存占用只与本组页数相关（默认 ≤20 页），而不是整本
+    PDF；也不再写 `_ocr_page_*.png` 临时文件（A8：省每页 PNG 编解码 + 100 页
+    200–400 MB 临时盘）。
+    """
+
+    __slots__ = ("path", "page_no", "dpi")
+
+    def __init__(self, path, page_no: int | None = None, dpi: int | None = None):
+        self.path = Path(path)
+        self.page_no = page_no
+        self.dpi = dpi
+
+    @property
+    def is_pdf_page(self) -> bool:
+        return self.page_no is not None
+
+    def label(self) -> str:
+        return (f"{self.path.name}#{self.page_no}" if self.is_pdf_page
+                else self.path.name)
+
+    def __repr__(self):                    # 调试/日志友好
+        return f"_PageSource({self.label()!r})"
+
+
+def _pixmap_to_image(pix):
+    """PyMuPDF Pixmap → PIL.Image（纯内存，不落盘）。
+
+    不带 alpha 的 RGB / 灰度 / CMYK 直接 frombytes（recognize 实际只会遇到 RGB）；
+    行距不是 width×n（理论上的对齐填充）、带 alpha 或罕见模式时退回 PNG 编解码
+    兜底——保证像素与旧版 `pix.save()` 出的文件完全一致（tests/test_pdf_inmemory.py
+    逐像素比对；带 alpha 的 pixmap 走 PNG 落盘时 PyMuPDF 会做 alpha 预处理，
+    直接 frombytes 会与之不同，故也归入兜底路径）。
+    """
+    from PIL import Image
+    w, h = int(pix.width), int(pix.height)
+    n = int(getattr(pix, "n", 3) or 3)
+    alpha = bool(getattr(pix, "alpha", 0))
+    mode = {(3, False): "RGB", (1, False): "L", (4, False): "CMYK"}.get((n, alpha))
+    stride = int(getattr(pix, "stride", w * n) or w * n)
+    if mode and stride == w * n and len(pix.samples) >= stride * h:
+        return Image.frombytes(mode, (w, h), pix.samples)
+    import io
+    return Image.open(io.BytesIO(pix.tobytes("png")))
+
+
+# 模型 bbox 的归一化上限：0–999（与上游 modeling_unlimitedocr.py 的
+# draw_bounding_boxes 里 `v / 999 * width` 一致）
+_BBOX_NORM = 999
+
+
+def bbox_to_pixels(bbox, width: int, height: int):
+    """模型 bbox（0–999 归一坐标）→ 页图像素框 (x1, y1, x2, y2)。
+
+    非法/退化（解析失败、反向、宽或高 <1px、页图尺寸非正）→ None。
+    结果夹在页图范围内。
+    """
+    try:
+        x1, y1, x2, y2 = (float(v) for v in bbox)
+    except (TypeError, ValueError):
+        return None
+    width, height = int(width or 0), int(height or 0)
+    if width <= 0 or height <= 0:
+        return None
+
+    def _px(v, size):
+        return min(size, max(0, int(v / _BBOX_NORM * size)))
+
+    px1, py1, px2, py2 = _px(x1, width), _px(y1, height), _px(x2, width), _px(y2, height)
+    if px2 - px1 < 1 or py2 - py1 < 1:
+        return None
+    return px1, py1, px2, py2
+
+
+# GUI 占位符：to_gui_markdown 把 `![](pageN_x1_y1_x2_y2.jpg)` 转成
+# `*［图片区域 第N页 (x1,y1)-(x2,y2)］*`。cjk_spacing 会在汉字与数字间补空格，
+# 因此各段之间允许空白。
+_IMG_REGION_RE = re.compile(
+    r"\*［图片区域\s*第\s*(\d+)\s*页\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)\s*-\s*"
+    r"\(\s*(\d+)\s*,\s*(\d+)\s*\)］\*")
+
+
+def _norm_bbox(bbox):
+    """bbox → 4 个 int 的元组；不是 4 元数值列表 → None。"""
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        return tuple(int(float(v)) for v in bbox)
+    except (TypeError, ValueError):
+        return None
+
+
+def _image_blocks(page_env):
+    """一页信封里的图片类块（image/figure/chart…，阅读序）。"""
+    blocks = page_env.get("blocks") if isinstance(page_env, dict) else None
+    if not isinstance(blocks, list):
+        return []
+    return [b for b in blocks if isinstance(b, dict) and b.get("type") in IMAGE_LABELS]
+
+
+def replace_image_placeholders(md: str, blocks: list, image, sink, page_no: int):
+    """把一页 Markdown 里的「图片区域」占位符换成真实图片链接（E15 的核心）。
+
+    md:     该页渲染后的 Markdown（含 0..n 个 `*［图片区域 …］*`）
+    blocks: 该页的图片类块（阅读序；bbox 为 0–999 归一坐标）
+    image:  该页的页图（PIL.Image；bbox 相对它的原始像素尺寸——模型打开图片
+            时不做 EXIF 方向校正，这里也不做，保持同一坐标系）
+    sink:   callable(page_no, index, crop_image, bbox) -> 链接目标 | None
+            （返回空值＝这张不要，占位符保留）
+    返回 (新 Markdown, [{"page","index","bbox","target"}, …])。
+
+    配对规则：占位符里的四个坐标 == 某块的 bbox → 精确配对；其余按阅读序
+    依次补配；没有块的占位符原样保留。任何一张失败只跳过该张，绝不让识别
+    结果整体失败。没有 sink / 页图 / 块时原样返回。
+    """
+    matches = list(_IMG_REGION_RE.finditer(md or ""))
+    if not matches or not blocks or image is None or sink is None:
+        return md, []
+    used, pairs = set(), [None] * len(matches)
+    for mi, m in enumerate(matches):          # ① bbox 精确配对
+        coords = tuple(int(m.group(i)) for i in range(2, 6))
+        for bi, blk in enumerate(blocks):
+            if bi not in used and _norm_bbox(blk.get("bbox")) == coords:
+                pairs[mi] = bi
+                used.add(bi)
+                break
+    free = iter(bi for bi in range(len(blocks)) if bi not in used)
+    for mi, bi in enumerate(pairs):           # ② 余下的按阅读序补配
+        if bi is None:
+            pairs[mi] = next(free, None)
+    width, height = image.size
+    out, pos, found, idx = [], 0, [], 0
+    for m, bi in zip(matches, pairs):
+        out.append(md[pos:m.start()])
+        pos = m.end()
+        if bi is None:
+            out.append(m.group(0))
+            continue
+        bbox = _norm_bbox(blocks[bi].get("bbox"))
+        box = bbox_to_pixels(bbox, width, height)
+        if box is None:
+            out.append(m.group(0))
+            continue
+        idx += 1
+        target = None
+        try:
+            crop = image.crop(box)
+            if crop.mode not in ("RGB", "L", "RGBA", "LA"):
+                crop = crop.convert("RGB")     # CMYK/P 等 PNG 存不了的 mode
+            target = sink(page_no, idx, crop, list(bbox))
+        except Exception as e:                 # 单张失败只记日志
+            try:
+                from applog import log_warn
+                log_warn(f"图片区域裁剪失败（第 {page_no} 页第 {idx} 张）："
+                         f"{type(e).__name__}: {e}")
+            except Exception:
+                pass
+        if not target or not isinstance(target, str):
+            out.append(m.group(0))
+            continue
+        p, x1, y1, x2, y2 = m.group(1, 2, 3, 4, 5)
+        alt = f"［图片区域 第{p}页 ({x1},{y1})-({x2},{y2})］"
+        dest = f"<{target}>" if re.search(r"[\s()]", target) else target
+        out.append(f"![{alt}]({dest})")
+        found.append({"page": page_no, "index": idx, "bbox": list(bbox),
+                      "target": target})
+    out.append(md[pos:])
+    return "".join(out), found
+
+
+def extract_group_images(md_pages, doc_pages, page_images, sink):
+    """对一组已渲染的页做图片区域提取（recognize 的组循环里调用）。
+
+    md_pages:    [(绝对页号, 该页 Markdown)]
+    doc_pages:   build_document() 的 pages（页号 = 绝对页号）
+    page_images: {绝对页号: PIL.Image | 文件路径}（本组的页图）
+    sink:        同 replace_image_placeholders
+    返回 (新的 [(页号, Markdown)], 记录列表)。页图是路径时才按需打开。
+    """
+    found_all: list[dict] = []
+    by_page = {}
+    for env in doc_pages or []:
+        if isinstance(env, dict):
+            try:
+                by_page[int(env.get("page"))] = env
+            except (TypeError, ValueError):
+                continue
+    out = []
+    for page_no, md in md_pages:
+        blocks = _image_blocks(by_page.get(page_no, {}))
+        if not blocks:
+            out.append((page_no, md))
+            continue
+        src = page_images.get(page_no)
+        image, close = None, False
+        try:
+            if src is None:
+                out.append((page_no, md))
+                continue
+            if hasattr(src, "size"):           # 已是 PIL.Image
+                image = src
+            else:
+                from PIL import Image
+                image = Image.open(src)
+                close = True
+            md, found = replace_image_placeholders(md, blocks, image, sink, page_no)
+            found_all.extend(found)
+        except Exception as e:                 # 页图打不开等：该页保留占位符
+            try:
+                from applog import log_warn
+                log_warn(f"页图不可用，第 {page_no} 页的图片区域未提取："
+                         f"{type(e).__name__}: {e}")
+            except Exception:
+                pass
+        finally:
+            if close and image is not None:
+                try:
+                    image.close()
+                except Exception:
+                    pass
+        out.append((page_no, md))
+    return out, found_all
+
+
 class OcrEngine:
     """封装 Unlimited-OCR-2。recognize() 加互斥锁，多线程安全。"""
 
@@ -961,44 +1193,160 @@ class OcrEngine:
 
     # ── PDF → 页图 ───────────────────────────────────────────
     @staticmethod
+    def _pdf_page_numbers(total: int, page_range: str = "") -> list[int]:
+        """PDF 本次要处理的页号（1-based、升序去重、夹在 [1, total] 内）。
+
+        空规格 = 全部页；非法规格 → EngineError(tr("err.badPageRange"))。
+        内存渲染（pdf_to_pages）与文件导出（pdf_to_images）共用这一份解析。
+        """
+        spec = str(page_range or "").strip()
+        if spec:
+            try:
+                numbers = _parse_page_spec(spec, total)
+            except ValueError as e:
+                raise EngineError(tr("err.badPageRange", spec=spec)) from e
+        else:
+            numbers = list(range(1, total + 1))
+        return [n for n in numbers if 1 <= n <= total]
+
+    @staticmethod
+    def _fitz():
+        """取 PyMuPDF（老名 fitz）；缺库抛带指引的 EngineError。"""
+        try:
+            import fitz   # pymupdf
+        except Exception as e:
+            raise EngineError(tr("err.noPymupdf")) from e
+        return fitz
+
+    @classmethod
+    def _open_pdf(cls, pdf_path):
+        fitz = cls._fitz()
+        try:
+            return fitz.open(str(pdf_path))
+        except Exception as e:                 # 不存在/损坏/加密等
+            raise EngineError(tr("err.pdfOpenFailed",
+                                 name=Path(pdf_path).name,
+                                 err=f"{type(e).__name__}: {e}")) from e
+
+    @classmethod
+    def pdf_page_list(cls, pdf_path, page_range: str = "") -> list[int]:
+        """PDF 本次要识别的页号列表（只读页数，不渲染）。
+
+        recognize() 用它在分组前把 PDF 展开成 _PageSource；页范围语义与
+        pdf_to_images 完全一致（见 _pdf_page_numbers）。
+        """
+        doc = cls._open_pdf(pdf_path)
+        try:
+            total = int(getattr(doc, "page_count", 0) or 0)
+            return cls._pdf_page_numbers(total, page_range)
+        finally:
+            doc.close()
+
+    @classmethod
+    def _render_pdf_page(cls, doc, page_no: int, dpi: int):
+        """已打开的 doc → 第 page_no 页的内存图像（RGB，不落盘）。"""
+        fitz = cls._fitz()
+        pix = doc[page_no - 1].get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72))
+        return _pixmap_to_image(pix)
+
+    @classmethod
+    def pdf_render_page(cls, pdf_path, page_no: int, dpi: int = 200, doc=None):
+        """渲染 PDF 的某一页为内存图像（A8）。doc 给定时不再重复打开文件。
+
+        dpi 经 _normalize_dpi 归一（None/非法 → 200，夹 [72, 600]）；页号越界
+        → EngineError(err.badPageRange)。
+        """
+        dpi = _normalize_dpi(dpi)
+        own = doc is None
+        doc = cls._open_pdf(pdf_path) if own else doc
+        try:
+            total = int(getattr(doc, "page_count", 0) or 0)
+            if not 1 <= int(page_no) <= total:
+                raise EngineError(tr("err.badPageRange", spec=str(page_no)))
+            return cls._render_pdf_page(doc, int(page_no), dpi)
+        finally:
+            if own:
+                doc.close()
+
+    @classmethod
+    def pdf_to_pages(cls, pdf_path, dpi: int = 200, page_range: str = "") -> list:
+        """PDF 逐页渲染为内存图像（A8：不写临时 PNG）。返回 [(原页号, PIL.Image), …]。
+
+        与 pdf_to_images 同一页范围语义、同一 dpi 归一；像素与 pdf_to_images
+        落盘的 PNG 一致（见 tests/test_pdf_inmemory.py）。缺 pymupdf 时抛带
+        指引的 EngineError。内存提示：整本一次渲染会同时持有所有页图，大 PDF
+        请走 recognize()（按组惰性渲染）。
+        """
+        dpi = _normalize_dpi(dpi)
+        doc = cls._open_pdf(pdf_path)
+        try:
+            total = int(getattr(doc, "page_count", 0) or 0)
+            numbers = cls._pdf_page_numbers(total, page_range)
+            return [(n, cls._render_pdf_page(doc, n, dpi)) for n in numbers]
+        finally:
+            doc.close()
+
+    def _render_pages(self, group: list) -> list:
+        """一组 _PageSource → 模型可直接吃的输入列表（与 group 等长、同序）。
+
+        图片仍是路径（模型自己打开，行为不变）；PDF 页在这里才光栅化成内存
+        图像（A8）：每份 PDF 在本组内只打开一次，渲染结果用完即弃，因此峰值
+        内存 ≈ 本组页数 × 单页位图，而不是整本 PDF。
+        """
+        out = []
+        docs: dict = {}
+        try:
+            for src in group:
+                if not src.is_pdf_page:
+                    out.append(src.path)
+                    continue
+                doc = docs.get(src.path)
+                if doc is None:
+                    doc = self._open_pdf(src.path)
+                    docs[src.path] = doc
+                out.append(self.pdf_render_page(
+                    src.path, src.page_no, dpi=src.dpi, doc=doc))
+        finally:
+            for doc in docs.values():
+                try:
+                    doc.close()
+                except Exception:
+                    pass
+        return out
+
+    @staticmethod
     def pdf_to_images(pdf_path: str | Path, dpi: int = 200,
                       out_dir: Path | None = None,
                       page_range: str = "") -> list[Path]:
-        """PDF 逐页转 PNG（pymupdf）。缺库时抛带指引的 EngineError。
+        """PDF 逐页转 PNG 文件（pymupdf）。缺库时抛带指引的 EngineError。
+
+        文件导出版（保留给需要落盘页图的调用方与测试）；recognize() 自 A8 起
+        走 pdf_to_pages 的内存路径，不再调用这里。
 
         dpi: 光栅化分辨率，默认 200（recognize 传入前会经 _normalize_dpi
         归一：None/非法 → 200，越界夹到 [72, 600]）。200 dpi 的 A4 ≈ 1654×2339，
         已覆盖模型 gundam 1×2 tile（1280 px 高）所需；更高 dpi 只增加转图
         时间与临时盘，不带来额外版面细节（模型会把页面缩到 640/1024 网格）。
-        out_dir: 输出目录（默认为 PDF 同目录）。临时目录由 recognize 创建并清理。
+        out_dir: 输出目录（默认为 PDF 同目录）。临时目录由调用方创建并清理。
         page_range: 只导出选中页（"1-3,5,10-"；空 = 全部页）。语法非法 →
           EngineError(tr("err.badPageRange"))；越界页号按"夹取后去重"处理
           （与 CLI --pages 同一份 page_range 实现）。输出文件名保留**原页号**
           （`_ocr_page_<stem>_0007.png`），调用方据此知道页的来源。
         """
-        try:
-            import fitz   # pymupdf
-        except Exception as e:
-            raise EngineError(tr("err.noPymupdf")) from e
+        fitz = OcrEngine._fitz()
         pdf_path = Path(pdf_path)
         out_dir = Path(out_dir or pdf_path.parent)
-        doc = fitz.open(str(pdf_path))
+        try:
+            doc = fitz.open(str(pdf_path))
+        except Exception as e:
+            raise EngineError(tr("err.pdfOpenFailed", name=pdf_path.name,
+                                 err=f"{type(e).__name__}: {e}")) from e
         try:
             total = int(getattr(doc, "page_count", 0) or 0)
-            spec = str(page_range or "").strip()
-            if spec:
-                try:
-                    numbers = _parse_page_spec(spec, total)
-                except ValueError as e:
-                    raise EngineError(
-                        tr("err.badPageRange", spec=spec)) from e
-            else:
-                numbers = list(range(1, total + 1))
+            numbers = OcrEngine._pdf_page_numbers(total, page_range)
             mat = fitz.Matrix(dpi / 72, dpi / 72)
             pages = []
             for n in numbers:
-                if n < 1 or n > total:
-                    continue
                 p = out_dir / f"_ocr_page_{pdf_path.stem}_{n:04d}.png"
                 doc[n - 1].get_pixmap(matrix=mat).save(str(p))
                 pages.append(p)
@@ -1011,6 +1359,8 @@ class OcrEngine:
 
         只在 page_range 非空时才尝试传该关键字：签名里有 page_range（或
         **kwargs）才传，否则按旧调用（只 out_dir/dpi）——保证旧桩不炸。
+        保留给仍需要「页图文件」的外部调用方；recognize() 自 A8 起走内存路径
+        （pdf_page_list + _render_pages），不再经过这里。
         """
         kwargs = {"out_dir": out_dir, "dpi": dpi}
         spec = str(page_range or "").strip()
@@ -1034,7 +1384,7 @@ class OcrEngine:
                   max_merged_pages: int = 0, drop_headers: bool = False,
                   dpi: int | None = None,
                   page_range: str = "", join_lines: bool = False,
-                  cjk_spacing: bool = False) -> dict:
+                  cjk_spacing: bool = False, image_sink=None) -> dict:
         """识别图片（可多页）。返回 {text, pages: [str], elapsed, ...}。
 
         image_paths: 一或多张图片路径（按页序）。
@@ -1048,17 +1398,26 @@ class OcrEngine:
           各组结果按原页序拼回。取舍：**跨组不共享上下文**——跨页表格/续页
           可能在组边界断开；组数与这一取舍会写入 log_ocr。
         crop_mode: None=沿用旧行为（不给模型，单图 gundam / 多页 base）；
-          "gundam"/"base"=强制；"auto"=单图 h/w>3（长截图）→ base，其余 → gundam，
-          多页 → base。多页请求 gundam 会降级为 base（上游只验证过单图切片）。
+          "gundam"/"base"=强制；"auto"=单图 gundam、多页 base（上游语义）。
+          多页请求 gundam 会降级为 base（上游只验证过单图切片）。
         drop_headers: True 时后处理丢弃 header/footer/page_number 三类版面块（E11）。
         dpi: PDF 逐页光栅化分辨率；None/非法 → 200（旧行为不变），仅对 .pdf 生效。
         page_range: PDF 页范围（"1-3,5,10-"；空 = 全部页）。非 PDF 输入忽略；
-          语法非法 → EngineError(err.badPageRange)。**只导出选中页**，因此
+          语法非法 → EngineError(err.badPageRange)。**只处理选中页**，因此
           后的分组/上限都按选中页计算。
         join_lines: 后处理把被硬换行拆开的同段文本接回去（E12）。
         cjk_spacing: 后处理给中英文/数字之间补空格（E14）。
           两者与 tableWarnings 由 ocr_postprocess 提供；尚未落地时被静默忽略
           （见 _render_with_stats 的签名兼容）。
+        image_sink: 开启图片区域提取（E15）。callable(page_no, index, crop_image,
+          bbox) → 该图的 Markdown 链接目标（如 `<名>_assets/page1_img1.png`）；
+          返回空值＝这张不要。给出时，引擎按布局块 bbox（0–999 归一）从页图
+          裁出 image/figure/chart 等区域交给 sink，并把该页 Markdown 里的
+          `*［图片区域 …］*` 占位符换成 `![［图片区域 …］](目标)`。None＝不提取
+          （占位符保持原样，行为与旧版一致）。
+
+        PDF（A8）：页在**该组进入推理前**才光栅化成内存图像，不再写临时 PNG；
+        峰值内存 ≈ 本组页数 × 单页位图。
 
         merged（默认）：尽量一次请求合并多页（跨页上下文，<PAGE> 分隔输出）；
         仅当页数超过 max_merged_pages 时才分组。
@@ -1075,10 +1434,12 @@ class OcrEngine:
           tableWarnings   后处理发现的表格问题数（各组之和；E12/E14 同批）
           effectiveMaxNewTokens 本次请求实际用的生成上限（None=模型默认）
           blocks          E2 结构化页/块：`[{page, blocks:[{type,label,level,
-                         bbox,text,mergePrev}]}]`，跨组汇总、页号连续。
-                         页号是**本次导出的页序**（page_range 生效后从 1 起），
-                         text 为渲染片段；被 drop_headers 丢掉的块不出现，
-                         整页被丢空则不出现在 pages 里。
+                          bbox,text,mergePrev}]}]`，跨组汇总、页号连续。
+                          页号是**本次处理的页序**（page_range 生效后从 1 起），
+                          text 为渲染片段；被 drop_headers 丢掉的块不出现，
+                          整页被丢空则不出现在 pages 里。
+          images          E15 提取记录 `[{page,index,bbox,target}]`（阅读序；
+                          未开启 image_sink 时为 []）。
         """
         if not self.ready:
             raise EngineError(tr("err.notLoaded"))
@@ -1092,6 +1453,7 @@ class OcrEngine:
         want_drop = bool(drop_headers)                            # E11
         want_join = bool(join_lines)                              # E12
         want_cjk = bool(cjk_spacing)                              # E14
+        want_images = callable(image_sink)                        # E15
         page_spec = str(page_range or "").strip()
 
         cancel_event = cancel_event or self.cancel_event
@@ -1103,6 +1465,7 @@ class OcrEngine:
         table_warnings_total = 0
         blocks_pages: list[dict] = []     # E2：跨组汇总的结构化页/块
         blocks_cursor = 0                 # 已处理页数（下一组 page_base = +1）
+        images_total: list[dict] = []     # E15：提取记录
         total_groups = 1
         effective_new = None
         # 流式钩子：识别期间 on_finalized_text 会累计字数并检查取消
@@ -1110,108 +1473,125 @@ class OcrEngine:
         _STREAM_HOOK["cancel_event"] = cancel_event
         _STREAM_HOOK["state"] = self.stream_state
         try:
-            # PDF 不是单张位图：先逐页转 PNG（临时文件，推理后清理）。
-            import tempfile as _tempfile
-            expanded: list[Path] = []
-            tmp_dirs: list[str] = []
-            try:
-                for p in image_paths:
-                    if p.suffix.lower() == ".pdf":
-                        tmp_dir = Path(_tempfile.mkdtemp(prefix="ocr_pdf_"))
-                        tmp_dirs.append(str(tmp_dir))
-                        expanded.extend(self._pdf_to_images_compat(
-                            p, out_dir=tmp_dir, dpi=pdf_dpi,
-                            page_range=page_spec))
-                    else:
-                        expanded.append(p)
-                if not expanded:
-                    raise EngineError(tr("err.noPages"))
-
-                n_pages = len(expanded)
-                # A3：分组必须在进入推理前切好——模型内部无法中途停下
-                page_groups = _plan_groups(expanded, merge_limit)
-                total_groups = len(page_groups)
-                group_size = len(page_groups[0]) if page_groups else 0
-
-                # A6：切片策略（单图可 auto；多页/分组一律 base）
-                if n_pages == 1:
-                    resolved_crop = _resolve_crop_mode(page_groups[0], crop_mode)
+            # A8：PDF 不再预先生成页图文件——只解析「要处理哪些页」，真正的
+            # 光栅化推迟到每组进入推理前（_render_pages），内存只与本组相关。
+            sources: list[_PageSource] = []
+            for p in image_paths:
+                if p.suffix.lower() == ".pdf":
+                    numbers = self.pdf_page_list(p, page_range=page_spec)
+                    sources.extend(_PageSource(p, n, pdf_dpi) for n in numbers)
                 else:
-                    resolved_crop = False
-                    if str(crop_mode or "").strip().lower() == "gundam":
-                        _log_ocr_safe("crop_mode=gundam 在多页合并下降级为 base"
-                                      "（上游只为单图验证过动态切片）")
-                # A2：本次请求的生成上限按「满组」口径（最后一组更小、实际更紧）
-                effective_new = _effective_max_new_tokens(
-                    page_tokens, group_size, explicit_new)
-                _log_plan(n_pages, total_groups, group_size, resolved_crop,
-                          page_tokens, effective_new, want_drop)
-                if page_spec or want_join or want_cjk:
-                    _log_ocr_safe(
-                        f"页范围/后处理：page_range={page_spec or '全部'} "
-                        f"join_lines={want_join} cjk_spacing={want_cjk}")
+                    sources.append(_PageSource(p))
+            if not sources:
+                raise EngineError(tr("err.noPages"))
 
-                if progress_cb:
-                    stage = (tr("eng.stageGundam") if n_pages == 1
-                             else tr("eng.stageMerged", n=n_pages))
-                    progress_cb(stage, 0, total_groups, 0.0)
+            n_pages = len(sources)
+            # A3：分组必须在进入推理前切好——模型内部无法中途停下
+            page_groups = _plan_groups(sources, merge_limit)
+            total_groups = len(page_groups)
+            group_size = len(page_groups[0]) if page_groups else 0
 
-                def _render(raw_text: str):
-                    """单页原始输出 → (GUI Markdown, 丢弃块数)；表格告警累加。"""
-                    nonlocal table_warnings_total
-                    md, dropped, warns = _render_with_stats(
-                        raw_text, drop_headers=want_drop,
-                        join_lines=want_join, cjk_spacing=want_cjk)
-                    table_warnings_total += warns
-                    return md, dropped
+            # A6：切片策略（单图可 auto；多页/分组一律 base）
+            if n_pages == 1:
+                resolved_crop = _resolve_crop_mode(page_groups[0], crop_mode)
+            else:
+                resolved_crop = False
+                if str(crop_mode or "").strip().lower() == "gundam":
+                    _log_ocr_safe("crop_mode=gundam 在多页合并下降级为 base"
+                                  "（上游只为单图验证过动态切片）")
+            # A2：本次请求的生成上限按「满组」口径（最后一组更小、实际更紧）
+            effective_new = _effective_max_new_tokens(
+                page_tokens, group_size, explicit_new)
+            _log_plan(n_pages, total_groups, group_size, resolved_crop,
+                      page_tokens, effective_new, want_drop)
+            if page_spec or want_join or want_cjk or want_images:
+                _log_ocr_safe(
+                    f"页范围/后处理：page_range={page_spec or '全部'} "
+                    f"join_lines={want_join} cjk_spacing={want_cjk} "
+                    f"extract_images={want_images}")
 
-                groups_done = 0
-                for group in page_groups:
-                    if cancel_event.is_set():
-                        break           # A3 组间检查点：取消在下一组推理前生效
-                    cap = _effective_max_new_tokens(
-                        page_tokens, len(group), explicit_new)
+            if progress_cb:
+                stage = (tr("eng.stageGundam") if n_pages == 1
+                         else tr("eng.stageMerged", n=n_pages))
+                progress_cb(stage, 0, total_groups, 0.0)
+
+            def _render(raw_text: str):
+                """单页原始输出 → (GUI Markdown, 丢弃块数)；表格告警累加。"""
+                nonlocal table_warnings_total
+                md, dropped, warns = _render_with_stats(
+                    raw_text, drop_headers=want_drop,
+                    join_lines=want_join, cjk_spacing=want_cjk)
+                table_warnings_total += warns
+                return md, dropped
+
+            groups_done = 0
+            for group in page_groups:
+                if cancel_event.is_set():
+                    break           # A3 组间检查点：取消在下一组推理前生效
+                cap = _effective_max_new_tokens(
+                    page_tokens, len(group), explicit_new)
+                rendered: list = []
+                try:
+                    rendered = self._render_pages(group)
                     text, gstats = self._infer(
-                        group, prompt, crop_mode=resolved_crop,
+                        rendered, prompt, crop_mode=resolved_crop,
                         max_new_tokens=cap)
-                    stats = gstats
-                    group_stats.append(gstats)
-                    if n_pages == 1:
-                        md, dropped = _render(text)
-                        results = [md]
+                except BaseException:
+                    rendered = None       # 出错/取消：立刻放掉本组页图的内存
+                    raise
+                stats = gstats
+                group_stats.append(gstats)
+                page_mds: list[tuple[int, str]] = []
+                if n_pages == 1:
+                    md, dropped = _render(text)
+                    page_mds = [(blocks_cursor + 1, md)]
+                    dropped_total += dropped
+                else:
+                    # 页序必须与 _build_blocks 的页号一一对齐：中间的**空页**
+                    # （<PAGE><PAGE>）要保留成空串，不能过滤掉——否则后面所有页
+                    # 的页号都提前一位，E15 按 blocks 页号找页图就会全部错位
+                    # （评审发现）。只去掉第一个 <PAGE> 之前的空串和末尾的悬空空段。
+                    parts = PAGE_SPLIT_RE.split(text)
+                    if parts and not parts[0].strip():
+                        parts = parts[1:]
+                    while parts and not parts[-1].strip():
+                        parts.pop()
+                    for i, part in enumerate(parts or [text.strip()]):
+                        md, dropped = _render(part)
+                        page_mds.append((blocks_cursor + 1 + i, md))
                         dropped_total += dropped
-                    else:
-                        parts = [p for p in PAGE_SPLIT_RE.split(text) if p.strip()]
-                        for part in (parts or [text.strip()]):
-                            md, dropped = _render(part)
-                            results.append(md)
-                            dropped_total += dropped
-                    groups_done += 1
-                    # E2：复用本组 raw_text 产出结构化 blocks（不重复跑后处理）
-                    doc = _build_blocks(text, page_base=blocks_cursor + 1,
-                                        drop_headers=want_drop)
-                    blocks_pages.extend(doc.get("pages") or [])
-                    blocks_cursor += len(group)
-                    if progress_cb:
-                        progress_cb(tr("prog.recognizeDone"), groups_done,
-                                    total_groups, time.time() - t0)
+                groups_done += 1
+                # E2：复用本组 raw_text 产出结构化 blocks（不重复跑后处理）
+                doc = _build_blocks(text, page_base=blocks_cursor + 1,
+                                    drop_headers=want_drop)
+                # E15：页图还在内存里 → 现在裁图并替换占位符
+                if want_images:
+                    page_imgs = {blocks_cursor + 1 + i: img
+                                 for i, img in enumerate(rendered)}
+                    page_mds, found = extract_group_images(
+                        page_mds, doc.get("pages") or [], page_imgs, image_sink)
+                    images_total.extend(found)
+                    page_imgs = None         # 不吊着本组页图，下一组渲染前就释放
+                rendered = None           # 本组页图用完即弃（下一组再渲染）
+                for _page_no, md in page_mds:
+                    results.append(md)
+                blocks_pages.extend(doc.get("pages") or [])
+                blocks_cursor += len(group)
+                if progress_cb:
+                    progress_cb(tr("prog.recognizeDone"), groups_done,
+                                total_groups, time.time() - t0)
 
-                if total_groups > 1 and groups_done:
-                    _log_ocr_safe(f"分组完成：{groups_done}/{total_groups} 组，"
-                                  f"{n_pages} 页")
-                if want_drop:
-                    _log_ocr_safe(
-                        f"页眉页脚丢弃：{dropped_total} 块（drop_headers=True）")
-                if table_warnings_total:
-                    _log_ocr_safe(
-                        f"表格告警：{table_warnings_total} 处（tableWarnings）")
-            finally:
-                for d in tmp_dirs:
-                    try:
-                        import shutil
-                        shutil.rmtree(d, ignore_errors=True)
-                    except OSError:
-                        pass
+            if total_groups > 1 and groups_done:
+                _log_ocr_safe(f"分组完成：{groups_done}/{total_groups} 组，"
+                              f"{n_pages} 页")
+            if want_drop:
+                _log_ocr_safe(
+                    f"页眉页脚丢弃：{dropped_total} 块（drop_headers=True）")
+            if table_warnings_total:
+                _log_ocr_safe(
+                    f"表格告警：{table_warnings_total} 处（tableWarnings）")
+            if want_images:
+                _log_ocr_safe(f"图片区域提取：{len(images_total)} 张（image_sink）")
         finally:
             _STREAM_HOOK["cancel_event"] = None
             _STREAM_HOOK["state"] = None
@@ -1240,12 +1620,16 @@ class OcrEngine:
             "tableWarnings": table_warnings_total,
             # E2：结构化页/块（跨组汇总；页号从 1 起连续，组内按输入页序）
             "blocks": blocks_pages,
+            # E15：图片区域提取记录（未开启时为空列表）
+            "images": images_total,
         }
 
-    def _infer(self, images: list[Path], prompt: str, crop_mode=None,
+    def _infer(self, images: list, prompt: str, crop_mode=None,
                max_new_tokens: int | None = None) -> tuple[str, dict]:
         """调 model.infer()（加锁串行）。返回 (纯文本, 度量 dict)。
 
+        images: 每页一项——图片文件路径（str/PathLike，模型自己打开）或已渲染
+        的 PIL.Image（A8 的 PDF 内存页；模型 infer 原生接受两者）。
         eval_mode=False → 解码走流式钩子（实时字数 + 取消中断）；
         钩子子类不打印，控制台保持安静。
         return_dict=True 拿 finish_reason / num_pages_out / expected_pages /
@@ -1257,7 +1641,8 @@ class OcrEngine:
             try:
                 kwargs = dict(
                     prompt=prompt,
-                    image_file=[str(p) for p in images],
+                    image_file=[str(p) if isinstance(p, (str, os.PathLike)) else p
+                                for p in images],
                     eval_mode=False,
                     temperature=0.0,
                     save_results=False,

@@ -250,33 +250,43 @@ class RecognizeWiringTest(unittest.TestCase):
             new=lambda self_eng, images, prompt, crop_mode=None,
             max_new_tokens=None: (text, dict(stats or {})))
 
-    def test_page_range_passed_to_pdf_to_images(self):
+    def test_page_range_passed_to_pdf_page_list(self):
+        """A8：页范围原样交给 pdf_page_list（新接缝；语义与旧 pdf_to_images 一致），
+        选中的页按原页号逐页交给 _render_pages。"""
         seen = {}
 
-        def fake_pdf(self_eng, pdf_path, dpi=200, out_dir=None,
-                     page_range=""):
-            seen.update(dpi=dpi, page_range=page_range)
-            return [Path(out_dir) / "p1.png"]
+        def fake_pages(self_eng, pdf_path, page_range=""):
+            seen.update(page_range=page_range, path=Path(pdf_path))
+            return [2, 3, 4]
+
+        def fake_render_pages(self_eng, group):
+            from PIL import Image
+            seen.setdefault("pages", []).extend(
+                (s.page_no, s.dpi, s.is_pdf_page) for s in group)
+            return [Image.new("RGB", (4, 4), "white") for _ in group]
 
         eng = _bare_engine()
-        with mock.patch.object(OcrEngine, "pdf_to_images", new=fake_pdf), \
-                self._infer_patch():
-            eng.recognize([Path("doc.pdf")], page_range="2-4")
+        with mock.patch.object(OcrEngine, "pdf_page_list", new=fake_pages), \
+                mock.patch.object(OcrEngine, "_render_pages", new=fake_render_pages), \
+                self._infer_patch(text="<PAGE>第一页<PAGE>第二页<PAGE>第三页"):
+            res = eng.recognize([Path("doc.pdf")], page_range="2-4")
         self.assertEqual(seen["page_range"], "2-4")
-        self.assertEqual(seen["dpi"], 200)
+        # 只渲染选中的 3 页，页号是原页号、dpi 已归一（未传 → 200）
+        self.assertEqual(seen["pages"], [(2, 200, True), (3, 200, True), (4, 200, True)])
+        self.assertEqual(len(res["pages"]), 3)
 
     def test_page_range_ignored_for_non_pdf(self):
         called = []
 
-        def fake_pdf(*a, **k):
+        def fake_pages(*a, **k):
             called.append(1)
             return []
 
         eng = _bare_engine()
-        with mock.patch.object(OcrEngine, "pdf_to_images", new=fake_pdf), \
+        with mock.patch.object(OcrEngine, "pdf_page_list", new=fake_pages), \
                 self._infer_patch():
             res = eng.recognize([Path("p1.png")], page_range="2-4")
-        self.assertEqual(called, [], "非 PDF 不应调用 pdf_to_images")
+        self.assertEqual(called, [], "非 PDF 不应解析页范围")
         self.assertEqual(res["text"], "正文")
 
     def test_join_cjk_kwargs_reach_postprocess_and_warnings_summed(self):

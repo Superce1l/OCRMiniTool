@@ -27,6 +27,9 @@ python cli.py --input ./scans --recursive --out ./out
 # PDF 只识别第 1-3 页与第 10 页到末页，导出纯文本
 python cli.py --input report.pdf --pages "1-3,10-" --format txt --out ./out
 
+# 图片/图表区域裁成 PNG（report_assets/）并把占位符换成链接（仅 Markdown 落盘）
+python cli.py --input report.pdf --out ./out --extract-images
+
 # 管道模式：stdout 只有一份 JSON，不落盘（进度/告警走 stderr）
 python cli.py --input a.png --json | jq '.pages[0].markdown'
 
@@ -59,8 +62,9 @@ python）。不要 `cd` 到别的目录再调用相对路径的 `cli.py`——�
 | `--device auto\|cuda\|cpu` | 推理设备，默认 `auto`（有 NVIDIA 用 CUDA，否则 CPU） |
 | `--max-page-tokens N` | 单页输出 token 上限。**引擎支持时透传，否则告警忽略**（见 §5） |
 | `--max-merged-pages N` | 每次请求最多合并多少页。引擎支持时透传；否则 CLI 侧按 N 页分块 |
-| `--crop-mode auto\|gundam\|base` | 切片策略。**缺省=沿用引擎旧行为**（单页 gundam、多页 base）；显式 `auto`=按长宽比自动（长截图 h/w>3 → base，其余 gundam）；`gundam`/`base`=强制 |
+| `--crop-mode auto\|gundam\|base` | 切片策略。**缺省=沿用引擎旧行为**（单页 gundam、多页 base）；显式 `auto` 与缺省等价（上游语义）；`gundam`/`base`=强制 |
 | `--drop-headers` | 丢弃页眉/页脚/页码块。**引擎支持时透传，否则告警忽略**（见 §5） |
+| `--extract-images` | 把页面里的图片/图表区域按版面框裁成 PNG，写到 `<结果名>_assets/`，Markdown 里的「图片区域」占位符换成相对链接。**只对 `--format md` 落盘生效**（纯管道或其它格式会告警忽略）；引擎不认识 `image_sink` 时告警忽略（见 §5） |
 | `--pages "1-3,5,10-"` | 仅对 PDF 生效的页范围（1-based；`10-` 表示到末页）。与 GUI 设置 `pdfPageRange` 同一份解析实现，但**只作用于本次运行**（见 §5.1） |
 | `--json` | stdout 只输出一个 JSON 对象（进度/告警一律走 stderr） |
 | `--quiet` | 抑制进度行与逐文件成功行（错误仍然打印） |
@@ -82,7 +86,10 @@ python）。不要 `cd` 到别的目录再调用相对路径的 `cli.py`——�
 文件名 = 输入文件名的 stem（非法字符净化、超长截断，同 GUI），后缀随格式；
 **同名不覆盖**：`a.md` 已存在时依次写 `a (1).md`、`a (2).md`。
 
-- `md`：与 GUI 的 Markdown 一致；多页时页间有 `<!-- page N -->` 分隔行
+- `md`：与 GUI 的 Markdown 一致；多页时页间有 `<!-- page N -->` 分隔行。
+  加 `--extract-images` 时图片/图表区域裁到 `<stem>_assets/page{p}_img{k}.png`，
+  Markdown 里写成 `![［图片区域 …］](<stem>_assets/page1_img1.png)`（相对链接，任何
+  Markdown 阅读器都能打开；目录名里的空格/括号会换成下划线）
 - `txt`：复用后端 `_md_to_plain`（去标题井号/粗斜体/链接/代码围栏，表格单元格转 tab）
 - `json`：见下（每份结果一个 JSON 文件）
 - `pdf`：**可搜索 PDF**——在原 PDF 上叠不可见文本层（见 §3.4）
@@ -132,6 +139,9 @@ python）。不要 `cd` 到别的目录再调用相对路径的 `cli.py`——�
 - `groups`：引擎实际分组数（`int`；未分组=1，CLI 侧分块时是各次之和；旧引擎缺该字段时为 `0`）。
 - **`--json` 且没给 `--format` 时不落盘**（纯管道模式）；给了 `--format` 则既写文件
   也在 stdout 输出 JSON。
+- `images`（E15）：`--extract-images` 的提取记录 `[{page, index, bbox, target}]`
+  （`bbox` 是 0–999 归一坐标，`target` 是写进 Markdown 的相对链接）；未开启时为 `[]`。
+  `--format json` 落盘的 `.json` 同样带该字段。
 
 #### JSON schema：`pages` → `blocks`（E2）
 
@@ -268,6 +278,7 @@ CLI 用 `inspect.signature(engine.recognize)` **探测参数名**，因此既吃
 | `--max-page-tokens` | 透传 `max_page_tokens=N`（`0`=不限；引擎会夹到 `[256, 65536]` 与上下文上限） | stderr 告警「已忽略」，继续识别 |
 | `--max-merged-pages` | 透传 `max_merged_pages=N`，引擎在**进入推理前**按 N 页切组（组间可取消；跨组不共享上下文） | **CLI 自己分块**：按 N 页一组多次调用 `engine.recognize`，结果按页序拼回 |
 | `--drop-headers` | 透传 `drop_headers=True`（丢弃 header/footer/page_number 版面块） | stderr 告警「已忽略」，继续识别 |
+| `--extract-images` | 透传 `image_sink=<AssetSink>`：引擎每裁出一张就回调落盘，并把占位符换成链接；失败/取消时 CLI 回滚已写的图片 | stderr 告警「已忽略」，占位符保持原样 |
 | `--crop-mode` | 显式给出时**原样传字符串**（`"auto"`/`"gundam"`/`"base"`），由引擎解析；不给则**不传该 kwarg**（引擎默认 `None`=旧行为） | 同左（`crop_mode` 参数名一直在，只是取值语义在引擎侧） |
 | `truncated` / `pagesMismatch` / `groups` | 读并写进 JSON（`groups` 归一为 int 计数） | 字段缺失 → `false` / `0`，不报错 |
 
@@ -275,9 +286,8 @@ CLI 用 `inspect.signature(engine.recognize)` **探测参数名**，因此既吃
 
 - 不给 `--crop-mode` → CLI **不传** `crop_mode`（引擎 `None`）：单图 gundam、多页 base，
   与改造前完全一致；
-- 给 `--crop-mode auto` → CLI 传字符串 `"auto"`，由引擎按长宽比判断：多页 → base，
-  单图长截图（h/w > 3）→ base，其余单图 → gundam。**不能把 `auto` 塌缩成 `None`**，
-  否则长截图自动降级不生效（长截图切片会退化成窄柱，慢且易截断）；
+- 给 `--crop-mode auto` → CLI 传字符串 `"auto"`，引擎按上游语义解释：多页 → base，
+  单图 → gundam（与缺省等价）。**不能把 `auto` 塌缩成 `None`**，否则语义漂移；
 - 给 `gundam` / `base` → 传字符串，强制该策略（多页时 gundam 会被引擎降级为 base，
   因为上游只验证过单图切片）。
 
@@ -300,6 +310,8 @@ GUI（设置页）把识别参数**持久化**在 `settings.json`，每次识别
 | `maxPageTokens`（默认 `4096`） | 单页输出 token 上限（0=不限） | `--max-page-tokens N` | 取值语义一致 |
 | `maxMergedPages`（默认 `20`） | 合并请求的页数上限（0=不限） | `--max-merged-pages N` | 旧引擎上 CLI 自己分块（见上表） |
 | `cropMode`（默认 `auto`） | 切片策略 | `--crop-mode auto\|gundam\|base` | 两边都透传字符串；CLI 不给则该 kwarg 不传 |
+| `extractImages`（默认 `false`） | 设置页「提取图片区域」：图片/图表裁成 PNG 存 `<stem>_assets/`，占位符换链接 | `--extract-images` | 两边都只对 Markdown 落盘生效；目录命名规则相同（`asset_dir_name`） |
+| `historyThumbs`（默认 `true`） | 设置页「最近识别显示缩略图」：写 `outputs/.thumbs/` | — | CLI 不写历史，也不生成缩略图 |
 
 `page_range.parse_pages` 的语义（GUI 与 CLI 完全一致）：
 1-based、逗号分隔的单页/闭区间/开区间，**越界夹取**并**升序去重**
@@ -364,10 +376,10 @@ GUI 里非法值会被设置页拒绝且**不写盘**（`err.badValue`）；CLI 
 ## 9. 测试
 
 ```bash
-python tests/run_tests.py test_cli     # 只跑 CLI 测试（不加载模型、不联网）
+python tests/run_tests.py test_cli test_cli_images   # 只跑 CLI 测试（不加载模型、不联网）
 python tests/run_tests.py             # 全量
 python tools/check.py                 # 静态体检（语法 / i18n / 行尾 / 版本口径）
 ```
 
-`tests/test_cli.py` 用假引擎覆盖主流程，所有落盘都在临时目录；`cli.py` 的
-`parse_pages` / `collect_inputs` / `build_arg_parser` 是纯函数，可脱离模型单测。
+`tests/test_cli.py` / `tests/test_cli_images.py` 用假引擎覆盖主流程，所有落盘都在临时目录；`cli.py` 的
+`parse_pages` / `collect_inputs` / `build_arg_parser` / `app_webview.parse_port` 是纯函数，可脱离模型单测。
