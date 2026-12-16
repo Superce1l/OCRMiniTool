@@ -99,7 +99,18 @@ class TestTextAndNoise(unittest.TestCase):
         self.assertEqual(convert(raw), "左栏右栏")
 
     def test_noise_content_dropped(self):
-        self.assertEqual(convert(blk("image", "[non-text]")), "")
+        # 文本块的噪声内容：仍然丢弃
+        self.assertEqual(convert(blk("text", "[non-text]")), "")
+        self.assertEqual(convert(blk("text", "[unreadable]")), "")
+        # 图片块没有 bbox：无从指认区域，照旧丢弃
+        self.assertEqual(convert(blk("image", "[non-text]", bbox="")), "")
+
+    def test_noise_content_image_with_bbox_becomes_placeholder(self):
+        # 图片块的「噪声内容」其实是「这里有张图」：有 bbox 就生成占位符
+        self.assertEqual(convert(blk("image", "[image]")),
+                         "*［图片区域 第1页 (0,0)-(100,100)］*")
+        self.assertEqual(convert(blk("figure", "[figure]", bbox="[1,2,3,4]")),
+                         "*［图片区域 第1页 (1,2)-(3,4)］*")
 
     def test_bare_block_prefix_fixed(self):
         # 模型偶尔漏 <BLOCK>，已知标签要能自己补回来
@@ -131,6 +142,44 @@ class TestGuiMarkdown(unittest.TestCase):
         raw = blk("image", "![](page1_0_0_10_10_1.jpg)")
         # 上游格式之外的占位符按原样保留（不做猜测性改写）
         self.assertIn("![](page1_0_0_10_10_1.jpg)", to_gui_markdown(raw))
+
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def _fixture(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+class TestRealModelImageBlocks(unittest.TestCase):
+    """Unlimited-OCR-2 的**真实**输出（v1.9.0 打包版冒烟时抓取，存 tests/fixtures/）。
+
+    图片/图表块是「空内容 + bbox」（`<BLOCK>chart[197, 308, 849, 580]<FORK>` 后面
+    直接是下一个块），不是早期以为的 `![](pageN_…jpg)` 引用。旧实现把这种块整个
+    丢掉——整页是一张图时结果甚至是空字符串；E15 也因此永远无占位符可换。
+    """
+
+    def test_real_pdf3_output_keeps_image_regions(self):
+        md = to_gui_markdown(_fixture("real_unlimitedocr2_pdf3.txt"))
+        self.assertEqual(md.count("*［图片区域"), 3)
+        self.assertIn("*［图片区域 第1页 (197,308)-(849,580)］*", md)   # chart
+        self.assertIn("*［图片区域 第2页 (158,266)-(843,584)］*", md)   # image
+        self.assertIn("*［图片区域 第3页 (197,308)-(849,579)］*", md)
+        # 图注与表格等文字内容原样保留，占位符落在原来的阅读位置
+        self.assertLess(md.index("季度营收（万元）"), md.index("第1页 (197,308)"))
+        self.assertIn("<table>", md)
+
+    def test_real_photo_only_page_is_not_empty(self):
+        raw = _fixture("real_unlimitedocr2_photo_only.txt")
+        self.assertEqual(to_gui_markdown(raw), "*［图片区域 第1页 (0,0)-(999,999)］*")
+        self.assertEqual(convert(raw), "*［图片区域 第1页 (0,0)-(999,999)］*")
+
+    def test_blocks_json_carries_placeholder_text_for_image_blocks(self):
+        from ocr_postprocess import build_document
+        doc = build_document(_fixture("real_unlimitedocr2_single_screenshot.txt"))
+        types = [(b["type"], b["text"]) for b in doc["pages"][0]["blocks"]]
+        self.assertIn(("chart", "*［图片区域 第1页 (211,264)-(805,701)］*"), types)
+        self.assertIn(("image_caption", "季度营收（万元）"), types)
 
 
 if __name__ == "__main__":

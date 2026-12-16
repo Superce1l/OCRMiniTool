@@ -125,6 +125,97 @@ class _Base(unittest.TestCase):
         return eng.recognize(paths, image_sink=sink, **kw)
 
 
+FIXTURES = ROOT / "tests" / "fixtures"
+
+
+def _fixture(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+class RealModelFormatTest(_Base):
+    """用 Unlimited-OCR-2 的**真实**输出（tests/fixtures/）走一遍提取。
+
+    真实输出里图片/图表块是「空内容 + bbox」，占位符由 ocr_postprocess 按 bbox
+    生成；这里验证占位符 → 裁图 → 链接在真实数据上闭环（v1.9.0 打包冒烟发现：
+    旧实现把这种块整个丢掉，E15 一张都提不出来）。
+    """
+
+    def _pages(self, n=3, w=400, h=300):
+        return [Image.open(self._png(f"p{i}.png", w, h)).convert("RGB") for i in range(1, n + 1)]
+
+    def test_real_pdf3_extracts_one_image_per_page(self):
+        pages = self._pages()
+        sink = RecordingSink()
+        res = self._run(_bare_engine(), [self.tmp / f"p{i}.png" for i in range(1, 4)],
+                        _fixture("real_unlimitedocr2_pdf3.txt"), sink)
+        self.assertEqual([(f["page"], f["index"]) for f in res["images"]],
+                         [(1, 1), (2, 1), (3, 1)])
+        self.assertEqual([f["target"] for f in res["images"]],
+                         ["doc_assets/page1_img1.png", "doc_assets/page2_img1.png",
+                          "doc_assets/page3_img1.png"])
+        for i, page_md in enumerate(res["pages"], start=1):
+            self.assertIn(f"![［图片区域 第{i}页 (", page_md)
+            self.assertNotIn("*［图片区域", page_md)
+        # 裁剪框 = bbox_to_pixels(模型 bbox, 400, 300)，裁图像素与 PIL 直接 crop 相同
+        from ocr_engine import bbox_to_pixels
+        page = pages[0]
+        for call, bbox in zip(sink.calls, ([197, 308, 849, 580], [158, 266, 843, 584],
+                                           [197, 308, 849, 579])):
+            self.assertEqual(call["bbox"], bbox)
+            box = bbox_to_pixels(bbox, 400, 300)
+            self.assertEqual(call["crop"].size, (box[2] - box[0], box[3] - box[1]))
+            self.assertEqual(call["crop"].tobytes(), page.crop(box).tobytes())
+        for im in pages:
+            im.close()
+
+    def test_real_photo_only_page_links_whole_page(self):
+        pages = self._pages(1)
+        sink = RecordingSink()
+        res = self._run(_bare_engine(), [self.tmp / "p1.png"],
+                        _fixture("real_unlimitedocr2_photo_only.txt"), sink)
+        self.assertEqual(res["pages"], ["![［图片区域 第1页 (0,0)-(999,999)］](doc_assets/page1_img1.png)"])
+        self.assertEqual(sink.calls[0]["crop"].size, (400, 300))
+
+    def test_real_output_without_sink_keeps_placeholders(self):
+        """不开提取：真实输出的图片区域现在是可见占位符（以前无声消失）。"""
+        res = self._run(_bare_engine(), [self.tmp / "p1.png"],
+                        _fixture("real_unlimitedocr2_photo_only.txt"))
+        self.assertEqual(res["pages"], ["*［图片区域 第1页 (0,0)-(999,999)］*"])
+        self.assertEqual(res["images"], [])
+        single = self._run(_bare_engine(), [self.tmp / "p1.png"],
+                           _fixture("real_unlimitedocr2_single_screenshot.txt"))
+        self.assertEqual(single["pages"][0].splitlines()[-1],
+                         "*［图片区域 第1页 (211,264)-(805,701)］*")
+        types = [b["type"] for b in single["blocks"][0]["blocks"]]
+        self.assertEqual(types, ["header", "text", "text", "image_caption", "chart"])
+
+    def test_real_output_page_numbers_are_absolute_across_groups(self):
+        """引擎逐页渲染：占位符页号必须是绝对页号（第 2 页起不能都标成第 1 页）。"""
+        segs = [s for s in ocr_postprocess.PAGE_SPLIT_RE.split(
+            _fixture("real_unlimitedocr2_pdf3.txt")) if s.strip()]
+        self.assertEqual(len(segs), 3)
+        self._pages()                         # 生成 p1..p3.png（页图必须是真文件）
+
+        def raw_fn(first, n):
+            return "".join(f"<PAGE>{segs[first - 1 + i]}" for i in range(n))
+        sink = RecordingSink()
+        res = self._run(_bare_engine(), [self.tmp / f"p{i}.png" for i in range(1, 4)],
+                        None, sink, raw_fn=raw_fn, max_merged_pages=2)
+        self.assertEqual(res["groups"], 2)
+        self.assertIn("![［图片区域 第1页 (197,308)-(849,580)］](doc_assets/page1_img1.png)",
+                      res["pages"][0])
+        self.assertIn("![［图片区域 第2页 (158,266)-(843,584)］](doc_assets/page2_img1.png)",
+                      res["pages"][1])
+        self.assertIn("![［图片区域 第3页 (197,308)-(849,579)］](doc_assets/page3_img1.png)",
+                      res["pages"][2])
+        # 第二组是单页组：_render(text) 也要带绝对页号
+        no_sink = self._run(_bare_engine(), [self.tmp / f"p{i}.png" for i in range(1, 4)],
+                            None, None, raw_fn=raw_fn, max_merged_pages=2)
+        self.assertIn("*［图片区域 第2页 (158,266)-(843,584)］*", no_sink["pages"][1])
+        self.assertIn("*［图片区域 第3页 (197,308)-(849,579)］*", no_sink["pages"][2])
+        self.assertNotIn("第1页 (158,266)", no_sink["pages"][1])
+
+
 class PlaceholderReplaceUnitTest(_Base):
     """replace_image_placeholders：纯函数层的配对/替换规则。"""
 

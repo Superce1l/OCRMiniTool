@@ -65,6 +65,22 @@ BARE_BLOCK_RE = re.compile(
 _IMG_PLACEHOLDER_RE = re.compile(r'!\[\]\(page(\d+)_(\d+)_(\d+)_(\d+)_(\d+)\.jpg\)')
 
 
+def image_region_placeholder(page_no, bbox) -> str | None:
+    """图片/图表区域的占位符：`*［图片区域 第N页 (x1,y1)-(x2,y2)］*`。
+
+    bbox 是模型给的 0–999 归一坐标；None/不足四个数 → None（调用方决定丢弃）。
+    这是占位符的**唯一**格式：`_render_group`（空内容图片块）与 `_img_repl`
+    （`![](pageN_x1_y1_x2_y2.jpg)` 引用）都走这里，E15 的配对正则按它解析。
+    """
+    if not bbox or len(bbox) < 4:
+        return None
+    try:
+        x1, y1, x2, y2 = (int(v) for v in bbox[:4])
+    except (TypeError, ValueError):
+        return None
+    return f'*［图片区域 第{int(page_no)}页 ({x1},{y1})-({x2},{y2})］*'
+
+
 def _scale(v):
     return max(0, min(1000, int(v)))
 
@@ -282,6 +298,16 @@ def _render_group(blocks, members, drop_headers=False, stats=None):
     elif base in IMAGE_LABELS:
         if contents:
             text = contents[0]
+        else:
+            # 真机实测（v1.9.0 冒烟，Unlimited-OCR-2 真实输出）：图片/图表块是
+            # **空内容 + bbox**（`<BLOCK>chart[197, 308, 849, 580]<FORK>` 后面直接
+            # 是下一个块），不是 `![](pageN_…jpg)` 引用。以前这里因为 text is None
+            # 把整块丢掉——图片区域在结果里无声消失，E15 永远没有占位符可换。
+            # 现在用 bbox 生成占位符：未开启提取时用户至少知道「这里有一张图」，
+            # 开启后 E15 按同一组坐标裁图并替换成链接。没有 bbox 的图片块仍丢弃。
+            text = image_region_placeholder(head.get('page'), head.get('bbox'))
+            if text is None:
+                return None
     elif not contents or base in DROP_LABELS:
         return None
     elif drop_headers and base in DROP_LABELS_OPT_IN:
@@ -622,18 +648,21 @@ def _finalize_text(md, join_lines=False, cjk_spacing=False, stats=None):
 
 
 def _convert_impl(result, drop_headers=False, stats=None,
-                  join_lines=False, cjk_spacing=False):
+                  join_lines=False, cjk_spacing=False, page_base=1):
     """convert() 的实现体：返回 Markdown 字符串，统计写进 stats。
 
     对外契约不变：`convert(result, ...) -> str`；需要统计时用
     `convert_with_stats()`。文本规整顺序见 _finalize_text()。
+
+    page_base: 这段 raw 的起始绝对页号。引擎按页渲染时逐页调用，图片占位符里的
+    「第 N 页」必须用绝对页号，否则第 2 页之后的图片都被标成第 1 页。
     """
     if stats is not None:
         stats.setdefault('droppedBlocks', 0)
         stats.setdefault('tableWarnings', 0)
     text = _strip_outer_fence(result)
 
-    blocks = _parse_blocks(text, page_base=1)
+    blocks = _parse_blocks(text, page_base=max(1, int(page_base or 1)))
     blocks = _merge_adjacent_titles(blocks)
     groups = _build_groups(blocks)
     items = _drop_empty_heads(_render_blocks(blocks, groups, drop_headers, stats))
@@ -650,50 +679,56 @@ def _convert_impl(result, drop_headers=False, stats=None,
     return _finalize_text(md, join_lines, cjk_spacing, stats)
 
 
-def convert(result, drop_headers=False, join_lines=False, cjk_spacing=False):
+def convert(result, drop_headers=False, join_lines=False, cjk_spacing=False,
+            page_base=1):
     """Unlimited-OCR 2 raw document string → Markdown（移植自上游 convert()）。
 
     契约不变：`convert(str) -> str`。drop_headers=True 时额外丢弃
     header/footer/page_number（E11）；join_lines=True 去掉硬换行（E12）；
     cjk_spacing=True 在汉字与拉丁/数字间补空格（E12）。
     LaTeX 定界符归一（E13）始终执行；表格列数校验只计数，不在此返回。
+    page_base: 起始绝对页号（只影响图片占位符里的页号；默认 1）。
     """
-    return _convert_impl(result, drop_headers, None, join_lines, cjk_spacing)
+    return _convert_impl(result, drop_headers, None, join_lines, cjk_spacing,
+                         page_base)
 
 
 def convert_with_stats(result, drop_headers=False, join_lines=False,
-                       cjk_spacing=False):
+                       cjk_spacing=False, page_base=1):
     """convert() 的带统计变体：返回 (markdown, stats)。
 
     stats 至少含：droppedBlocks（E11 丢弃块数）、tableWarnings（E14 列数不符
     的表格块数）。
     """
     stats = {'droppedBlocks': 0, 'tableWarnings': 0}
-    md = _convert_impl(result, drop_headers, stats, join_lines, cjk_spacing)
+    md = _convert_impl(result, drop_headers, stats, join_lines, cjk_spacing,
+                       page_base)
     return md, stats
 
 
 def to_gui_markdown(raw: str, drop_headers=False, join_lines=False,
-                    cjk_spacing=False) -> str:
-    """convert() + GUI 适配：图片占位 → 斜体区域说明（本工具不落盘裁剪图）。"""
+                    cjk_spacing=False, page_base=1) -> str:
+    """convert() + GUI 适配：图片区域 → 斜体占位说明（开 E15 后再换成图片链接）。"""
     return to_gui_markdown_with_stats(raw, drop_headers, join_lines,
-                                      cjk_spacing)[0]
+                                      cjk_spacing, page_base)[0]
 
 
 def to_gui_markdown_with_stats(raw: str, drop_headers=False, join_lines=False,
-                               cjk_spacing=False):
+                               cjk_spacing=False, page_base=1):
     """to_gui_markdown() 的带统计变体：返回 (markdown, stats)。
 
     管线：layout 块→Markdown（drop_headers 在此生效）→ normalize_latex（始终）
     → join_lines（开关）→ cjk_spacing（开关）→ check_tables（始终，仅计数）
     → GUI 图片占位替换。stats 含 droppedBlocks / tableWarnings。
+    page_base: 起始绝对页号（引擎逐页/逐组调用时传；占位符页号用它）。
     """
     stats = {'droppedBlocks': 0, 'tableWarnings': 0}
-    md = _convert_impl(raw, drop_headers, stats, join_lines, cjk_spacing)
+    md = _convert_impl(raw, drop_headers, stats, join_lines, cjk_spacing,
+                       page_base)
 
     def _img_repl(m):
         page, x1, y1, x2, y2 = m.groups()
-        return f'*［图片区域 第{page}页 ({x1},{y1})-({x2},{y2})］*'
+        return image_region_placeholder(page, (x1, y1, x2, y2)) or ''
     return _IMG_PLACEHOLDER_RE.sub(_img_repl, md), stats
 
 

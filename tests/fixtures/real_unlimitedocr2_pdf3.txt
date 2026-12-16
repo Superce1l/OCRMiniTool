@@ -1,0 +1,20 @@
+<PAGE><BLOCK>title<LEVEL1>[78, 61, 723, 88]<FORK>v 1.9.0 冒烟测试文档 第 1 页
+<BLOCK>text[78, 113, 894, 147]<FORK>Un limited - OCR - 2 是百度开源的文档解析模型，约 3.3B 参数，采用 64 选 6 的 MoE 架构。本页用于验证 v1.9.0 的 PDF
+<BLOCK>text[80, 149, 844, 184]<FORK>内存渲染（A8）与图片区域提取（E15）：页面里的图表和照片应被裁成 PNG 并在 Markdown 中替换为图片链接。
+<BLOCK>image_caption[352, 282, 600, 310]<FORK>季度营收（万元）
+<BLOCK>chart[197, 308, 849, 580]<FORK>
+<BLOCK>page_number[418, 957, 496, 969]<FORK>- 1 -
+<PAGE><BLOCK>title<LEVEL1>[78, 61, 723, 88]<FORK>v 1.9.0 冒烟测试文档 第 2 页
+<BLOCK>text[78, 113, 894, 184]<FORK>Unlimited-OCR-2 是百度开源的文档解析模型，约 3.3B 参数，采用 64 选 6 的 MoE 架构。本页用于验证 v1.9.0 的 PDF 内存渲染（A8）与图片区域提取（E15）：页面里的图表和照片应被裁成 PNG 并在 Markdown 中替换为图片链接。
+<BLOCK>image[158, 266, 843, 584]<FORK>
+<BLOCK>image_caption[79, 588, 377, 606]<FORK>图 2 风景照片（第 2 页）
+<BLOCK>page_number[418, 957, 496, 969]<FORK>- 2 -
+<PAGE><BLOCK>title<LEVEL1>[77, 61, 723, 88]<FORK>v 1.9.0 冒烟测试文档 第 3 页
+<BLOCK>text[78, 114, 894, 147]<FORK>Unlimited-OCR-2 是百度开源的文档解析模型，约 3.3B 参数，采用 64 选 6 的 MoE 架构。本页用于验证 v1.9.0 的 PDF
+<MERGE>
+<BLOCK>text[80, 149, 844, 184]<FORK>内存渲染（A8）与图片区域提取（E15）：页面里的图表和照片应被裁成 PNG 并在 Markdown 中替换为图片链接。
+<BLOCK>image_caption[352, 282, 600, 310]<FORK>季度营收（万元）
+<BLOCK>chart[197, 308, 849, 579]<FORK>
+<BLOCK>other[79, 611, 432, 629]<FORK>图 3 季度营收柱状图（第 3 页）
+<BLOCK>table[99, 662, 675, 810]<FORK><table><tr><td>项目</td><td>数值</td></tr><tr><td>页面数</td><td>3</td></tr><tr><td>图片数</td><td>3</td></tr><tr><td>输出</td><td>Markdown</td></tr></table>
+<BLOCK>page_number[418, 957, 496, 969]<FORK>- 3 -

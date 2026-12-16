@@ -16,9 +16,11 @@
 """
 from __future__ import annotations
 
+import gc
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -48,8 +50,21 @@ _NEED_FITZ = unittest.skipUnless(FITZ_OK, "需要 PyMuPDF")
 
 
 def _rmtree(p: Path):
-    if p.exists():
+    """删临时目录（先 GC 再删，失败重试几次）。
+
+    assertRaises 的上下文对象把异常吊到测试方法返回之后；异常↔traceback↔帧
+    是环，要等 GC 才回收，而「PDF 打不开」那条路径上 PyMuPDF 的文件句柄正挂在
+    这些帧里——不先 collect，Windows 上坏 PDF 被占着（WinError 32），整个目录
+    都会留在 %TEMP%（实测每次全量跑漏一个目录）。
+    """
+    for _ in range(10):
+        gc.collect()
+        if not p.exists():
+            return
         shutil.rmtree(p, ignore_errors=True)
+        if not p.exists():
+            return
+        time.sleep(0.05)
 
 
 # ══════════════════════════════════════════════════════════════════

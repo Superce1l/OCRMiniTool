@@ -59,15 +59,19 @@ def _build_blocks(raw_text: str, *, page_base: int, drop_headers: bool):
 
 
 def _render_with_stats(raw_text: str, *, drop_headers: bool,
-                       join_lines: bool, cjk_spacing: bool):
+                       join_lines: bool, cjk_spacing: bool, page_base: int = 1):
     """调后处理并返回 (markdown, droppedBlocks, tableWarnings)。
 
     后处理（ocr_postprocess）由另一路同事加 `join_lines` / `cjk_spacing` 两个
     kwarg 与 `stats["tableWarnings"]`。这里用签名探测**只传它认识的参数**，
     因此任一侧先落地都不炸：对方没落地时两个开关被静默忽略、tableWarnings
     按 0 返回（GUI 侧仍能拿到该字段，语义为"没有告警"）。
+
+    page_base: 这段 raw 的起始绝对页号（引擎逐页渲染时传），只影响图片占位符
+    里的「第 N 页」；后处理不认识该参数时按 1（旧行为）。
     """
-    extra = {"join_lines": bool(join_lines), "cjk_spacing": bool(cjk_spacing)}
+    extra = {"join_lines": bool(join_lines), "cjk_spacing": bool(cjk_spacing),
+             "page_base": max(1, int(page_base or 1))}
     kwargs = {"drop_headers": bool(drop_headers)}
     try:
         params = inspect.signature(to_gui_markdown_with_stats).parameters
@@ -821,8 +825,9 @@ def replace_image_placeholders(md: str, blocks: list, image, sink, page_no: int)
         if not target or not isinstance(target, str):
             out.append(m.group(0))
             continue
-        p, x1, y1, x2, y2 = m.group(1, 2, 3, 4, 5)
-        alt = f"［图片区域 第{p}页 ({x1},{y1})-({x2},{y2})］"
+        x1, y1, x2, y2 = m.group(2, 3, 4, 5)
+        # alt 用该页的绝对页号（占位符里的页号应与之一致；不一致时以页号为准）
+        alt = f"［图片区域 第{page_no}页 ({x1},{y1})-({x2},{y2})］"
         dest = f"<{target}>" if re.search(r"[\s()]", target) else target
         out.append(f"![{alt}]({dest})")
         found.append({"page": page_no, "index": idx, "bbox": list(bbox),
@@ -1515,12 +1520,18 @@ class OcrEngine:
                          else tr("eng.stageMerged", n=n_pages))
                 progress_cb(stage, 0, total_groups, 0.0)
 
-            def _render(raw_text: str):
-                """单页原始输出 → (GUI Markdown, 丢弃块数)；表格告警累加。"""
+            def _render(raw_text: str, page_no: int = 1):
+                """一页原始输出 → (GUI Markdown, 丢弃块数)；表格告警累加。
+
+                page_no 是该页的**绝对**页号：图片占位符里的「第 N 页」由后处理
+                按它生成（旧实现逐页渲染时都按第 1 页算，第 2 页起的图片全被标
+                成第 1 页——真实输出接入后才暴露）。
+                """
                 nonlocal table_warnings_total
                 md, dropped, warns = _render_with_stats(
                     raw_text, drop_headers=want_drop,
-                    join_lines=want_join, cjk_spacing=want_cjk)
+                    join_lines=want_join, cjk_spacing=want_cjk,
+                    page_base=page_no)
                 table_warnings_total += warns
                 return md, dropped
 
@@ -1543,7 +1554,7 @@ class OcrEngine:
                 group_stats.append(gstats)
                 page_mds: list[tuple[int, str]] = []
                 if n_pages == 1:
-                    md, dropped = _render(text)
+                    md, dropped = _render(text, blocks_cursor + 1)
                     page_mds = [(blocks_cursor + 1, md)]
                     dropped_total += dropped
                 else:
@@ -1557,7 +1568,7 @@ class OcrEngine:
                     while parts and not parts[-1].strip():
                         parts.pop()
                     for i, part in enumerate(parts or [text.strip()]):
-                        md, dropped = _render(part)
+                        md, dropped = _render(part, blocks_cursor + 1 + i)
                         page_mds.append((blocks_cursor + 1 + i, md))
                         dropped_total += dropped
                 groups_done += 1

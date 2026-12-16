@@ -1,0 +1,5 @@
+<PAGE><BLOCK>header[13, 15, 259, 51]<FORK>OCR 小工具·单图冒烟
+<BLOCK>text[20, 92, 339, 129]<FORK>这是一张截图风格的输入图片。
+<BLOCK>text[21, 139, 478, 177]<FORK>下面嵌入一张图表，期望被提取为图片区域。
+<BLOCK>image_caption[370, 216, 588, 263]<FORK>季度营收（万元）
+<BLOCK>chart[211, 264, 805, 701]<FORK>
