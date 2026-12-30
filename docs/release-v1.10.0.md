@@ -101,7 +101,17 @@
 
 ## 打包记录
 
-（构建后补：EXE 版本资源、启动、`/api/status` 版本、窗口层读数、退出。）
+- `tools/build_exe.py --zip`（build_venv，PyInstaller 6.22.3，96 s）：EXE 29.8 MiB、onedir 293.9 MiB /
+  3395 文件 → `OCRMiniTool-v1.10.0-windows-x64.zip` 144.0 MiB；EXE 属性 FileVersion / ProductVersion
+  = 1.10.0；zip 内无 `settings.json` / `logs/` / `outputs/`；`_internal\webview_assets\` 带
+  `windowControls.js`、新 `app.css`、新 `index.html`。
+- **打包版冒烟**（产物拷到 `%LOCALAPPDATA%\OCRMiniTool-smoke` 运行，避开受管工作区的 Low 完整性
+  标签；Win10 1909 @150%）：启动 `v1.10.0 · frozen=是`，`/api/status` 版本 1.10.0、
+  `/api/window` → `native:true`、OpenAPI 含 `/api/window`；窗口 `WS_CAPTION` 已清，最大化后客户区
+  = 工作区 1920×1140、还原矩形与启动时一致；页面 `html.native` + 窗口按钮显示、
+  `windowControls.js` 已加载、`app.css?v=4` 生效、**全新安装默认深色**；`/api/window close`
+  → 进程退出，日志 0 WARN / 0 ERROR。
+- 未跑真模型（构建机未装推理引擎组件）。
 
 ## 升级提示
 
