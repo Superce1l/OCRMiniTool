@@ -173,8 +173,10 @@ class FlavorProgressTest(unittest.TestCase):
 
     def test_flavor_progress_uses_track_and_fill(self):
         html = read(INDEX)
-        body = chunk(html, 'id="flavor-progress"', "</div>\n          </div>")
+        # 从 #flavor-progress 到它的状态行 #flavor-status 之间必须是 .bar > i#flavor-bar 结构
+        body = chunk(html, 'id="flavor-progress"', 'id="flavor-status"')
         self.assertIn('<div class="bar"><i id="flavor-bar"', body)
+        self.assertIn('role="progressbar"', body)
         # 旧写法（把轨道当成填充条）必须消失
         self.assertNotIn('<div class="bar" id="flavor-bar">', html)
 

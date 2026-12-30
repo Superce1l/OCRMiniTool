@@ -7,6 +7,8 @@
    ============================================================ */
 (function () {
   "use strict";
+  // 自绘标题栏（js/windowControls.js）经 getWindowInfo / windowAction 走 /api/window；
+  // 非原生窗口（浏览器 / mock）回 native=false，顶栏不显示窗口按钮。
 
   // 文案：I18N 语言包就绪时用之；file:// 预览取不到语言包时回退中文原句
   const tr = (k, params, fb) =>
@@ -184,6 +186,16 @@
       if (MODE === "web") return apiGet("/api/env");
       return { ok: true, selected: "cpu", recommended: "cpu", reason: "", options: [], installed: null, envDownloading: false };
     },
+    // 自绘标题栏（原生 WebView 窗口）：顶栏的最小化 / 最大化 / 关闭 / 拖动。
+    // 浏览器与 mock 没有原生窗口 → native=false，调用一律回 ok=false（页面不显示按钮）。
+    async getWindowInfo() {
+      if (MODE === "web") { try { return await apiGet("/api/window"); } catch (e) {} }
+      return { native: false, maximized: false };
+    },
+    async windowAction(action, extra) {
+      if (MODE !== "web") return { ok: false, native: false };
+      return apiPost("/api/window", Object.assign({ action }, extra || {}));
+    },
     async setEnvFlavor(flavor) {
       if (MODE === "web") return apiPost("/api/env/set", { flavor });
       return { ok: true, flavor, message: "mock" };
@@ -284,7 +296,7 @@
       cudaName: "", vramGb: 0, busy: false, busyLabel: "",
     },
     settings: {
-      modelDir: "", mirror: "", devicePref: "auto", theme: "light", scale: 100, lang: "zh",
+      modelDir: "", mirror: "", devicePref: "auto", theme: "dark", scale: 100, lang: "zh",
       maxPageTokens: 4096, maxMergedPages: 20, cropMode: "auto", dropHeaders: false,
       languages: window.I18N ? window.I18N.LANGUAGES.slice() : [],
     },

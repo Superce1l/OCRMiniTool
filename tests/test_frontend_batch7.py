@@ -125,10 +125,13 @@ class HistoryThumbTest(unittest.TestCase):
 
 class AssetVersionTest(unittest.TestCase):
     def test_cache_busters_bumped(self):
+        """「仪器台」改版：css / app.js / bridge.js 版本号同步递增，新增 windowControls.js。"""
         html = read(INDEX)
-        self.assertIn('css/app.css?v=3"', html)
-        self.assertIn('js/app.js?v=5"', html)
-        self.assertIn('js/bridge.js?v=5"', html)
+        self.assertIn('css/app.css?v=4"', html)
+        self.assertIn('js/app.js?v=6"', html)
+        self.assertIn('js/bridge.js?v=6"', html)
+        self.assertIn('js/i18n.js?v=4"', html)
+        self.assertIn('js/windowControls.js?v=1"', html)
 
 
 if __name__ == "__main__":

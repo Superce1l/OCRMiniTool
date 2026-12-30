@@ -29,6 +29,8 @@ Host/Origin 校验挡 DNS rebinding / 跨站 POST。
   GET  /api/jobs/{id}        → 任务状态/结果（轮询）
   POST /api/jobs/{id}/cancel → 取消任务
   GET  /api/openapi.json     → OpenAPI 3.0 文档（openapi_schema.py）
+  GET  /api/window           → 自绘标题栏：{native, maximized}（页面据此显示窗口按钮）
+  POST /api/window           → 自绘标题栏：{action: drag-start|move|minimize|toggle-max|close}
   GET  /api/output-asset     → 结果里引用的提取图片（E15；?path=相对输出目录）
   GET  /api/history-thumb    → 历史缩略图（E20；?name=历史文件名）
   POST /api/cancel          → 请求取消当前任务
@@ -573,6 +575,8 @@ class WebViewServer:
                     return self._json(server.backend.get_settings())
                 if path == "/api/history":
                     return self._json(server.backend.list_history())
+                if path == "/api/window":         # 自绘标题栏：是不是原生窗口 / 是否最大化
+                    return self._json(server.backend.window_info())
                 if path == "/api/events":
                     return self._sse()
                 # E18：OpenAPI 文档（手写静态 schema，见 openapi_schema.py）
@@ -682,6 +686,11 @@ class WebViewServer:
                             str(body.get("fmt") or "")))
                     if path == "/api/open-output":
                         return self._json({"ok": server.backend.open_output_dir()})
+                    if path == "/api/window":         # 自绘标题栏：拖动 / 最小化 / 最大化 / 关闭
+                        if self.client_address[0] not in ("127.0.0.1", "::1"):
+                            self._drain_body()        # 体未读：先排空再回错，避免 keep-alive 串包
+                            return self._err(403, "local only")
+                        return self._json(server.backend.window_action(self._read_json_body()))
                     if path == "/api/shutdown":
                         return self._shutdown()
                     self._drain_body()

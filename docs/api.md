@@ -2,7 +2,7 @@
 
 | 项目 | 说明 |
 |---|---|
-| 适用版本 | **v1.9.0**（第七批 E18 起提供稳定接口说明；更早版本只有 GUI 内部用的端点） |
+| 适用版本 | **v1.10.0**（第七批 E18 起提供稳定接口说明；v1.10.0 新增自绘标题栏用的 `GET`/`POST /api/window`；更早版本只有 GUI 内部用的端点） |
 | 协议 | 纯 HTTP/1.1 + JSON（stdlib `http.server`），SSE 推进度；无鉴权 |
 | 绑定 | 只绑 `127.0.0.1`；端口默认**随机**（启动时打印），`--port N` / `OCRMT_PORT` 可固定 |
 | 机器可读文档 | `GET /api/openapi.json`（OpenAPI 3.0.3，手写于 `openapi_schema.py`） |
@@ -139,6 +139,7 @@ GET /api/history-thumb?name=<历史文件名>.md                  → 缩略图�
 | `GET /api/history` / `POST /api/history-read` / `POST /api/history-delete` | 历史列表 / 读取 / 删除（删除连带图片目录与缩略图） |
 | `GET /api/events` | SSE：`dl-progress` / `load-progress` / `progress` / `status` / `job-progress` |
 | `POST /api/browse-file` / `browse-folder` / `open-output` / `shutdown` | 原生对话框、打开输出目录、退出 |
+| `GET`/`POST /api/window` | 自绘标题栏：`GET` 回 `{native, maximized}`（非原生窗口 `native=false`，页面不显示窗口按钮）；`POST {action}` 取 `drag-start{x,y}` / `move{dx,dy}` / `minimize` / `toggle-max` / `close`。关闭走 `WM_CLOSE`，「有任务在跑」的关窗拦截照常生效；没有窗口控制器（浏览器 / Edge fallback）时一律 `ok=false` |
 
 完整字段以 `GET /api/openapi.json` 为准（`tests/test_jobs_api.py` 会卡「server 路由
 ⇄ 文档」的双向契约，改路由忘了改文档会直接红）。

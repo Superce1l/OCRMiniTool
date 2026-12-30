@@ -17,6 +17,7 @@ import base64
 import json
 import inspect
 import locale
+import math
 import os
 import re
 import secrets
@@ -57,7 +58,7 @@ DEFAULT_SETTINGS = {
     "devicePref": "auto",  # auto | cuda | cpu
     "torchFlavor": "",     # 推理引擎组件：""=auto(按硬件推荐) | cpu | cu128
     "outFormat": "md",     # 识别结果保存格式：md | txt | json
-    "theme": "light",
+    "theme": "dark",       # 外观：dark（默认，「仪器台」主视觉）| light | system
     "scale": 100,
     "lang": "zh",          # 界面语言，默认中文（en | zh；i18n.py / i18n.js）
     "pythonPath": "",      # 自定义 Python 解释器（源码运行时）；空 = 启动器选择的 venv
@@ -692,6 +693,7 @@ class WebBackend:
     def __init__(self, on_event=None):
         self._on_event = on_event or (lambda ev, payload: None)
         self._theme_cb = None
+        self._win_ctrl = None            # 自绘标题栏的窗口控制器（None = 不是原生窗口）
         self.settings = SettingsStore(SETTINGS_FILE)
         self.engine = OcrEngine(self._model_dir())
 
@@ -778,7 +780,7 @@ class WebBackend:
                 "devicePref": cur.get("devicePref", "auto"),
                 "torchFlavor": cur.get("torchFlavor", ""),
                 "outFormat": cur.get("outFormat", "md"),
-                "theme": cur.get("theme", "light"),
+                "theme": cur.get("theme", "dark"),   # 外观默认深色（设计系统「仪器台」主视觉；与 css :root 默认 token 一致）
                 "scale": cur.get("scale", 100),
                 "lang": cur.get("lang", "zh"),
                 "pythonPath": cur.get("pythonPath", ""),
@@ -840,7 +842,8 @@ class WebBackend:
         return self.get_settings()
 
     def persisted_theme(self) -> str:
-        return self._settings_raw().get("theme", "light")
+        """目前持久化的外观设置（light/dark/system），供窗口层决定初始标题栏。默认深色。"""
+        return self._settings_raw().get("theme", "dark") or "dark"
 
     def _probe_output_dir(self, output_dir: str) -> str | None:
         """E19：验证输出目录可创建、可写。返回 None=可用，否则返回错误文案。
@@ -860,6 +863,58 @@ class WebBackend:
 
     def set_theme_callback(self, cb):
         self._theme_cb = cb
+
+    # ── 自绘标题栏（原生 WebView 窗口）──────────────────────────
+    #   原生窗口没有系统标题栏，页面顶栏兼任：最小化 / 最大化 / 关闭 / 拖动经
+    #   GET/POST /api/window 到这里，再交给 app_webview 登记的窗口控制器。
+    #   没有控制器（浏览器标签页、Edge fallback、局域网端点）→ native=False，
+    #   页面据此不显示那三个窗口按钮。
+    def set_window_controller(self, ctrl):
+        """由 app_webview 在开窗前注册：控制器提供 info / begin_drag / move /
+        minimize / toggle_maximize / close。"""
+        self._win_ctrl = ctrl
+
+    def window_info(self) -> dict:
+        ctrl = getattr(self, "_win_ctrl", None)
+        if ctrl is None:
+            return {"native": False, "maximized": False}
+        try:
+            return ctrl.info()
+        except Exception as e:
+            return {"native": False, "maximized": False, "error": str(e)}
+
+    @staticmethod
+    def _finite(body: dict, key: str) -> float:
+        """JSON 里的数字字段：非有限值（NaN / inf）、字符串一律当 0，并夹在 ±1e4
+        （一次拖动增量不该有上万像素，防止把窗口甩到屏幕外找不回来）。"""
+        try:
+            v = float(body.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(v):
+            return 0.0
+        return max(-1e4, min(1e4, v))
+
+    def window_action(self, body: dict) -> dict:
+        body = body or {}
+        ctrl = getattr(self, "_win_ctrl", None)
+        if ctrl is None:
+            return {"ok": False, "native": False, "error": "not a native window"}
+        action = str(body.get("action", "") or "")
+        try:
+            if action == "drag-start":
+                return ctrl.begin_drag(self._finite(body, "x"), self._finite(body, "y"))
+            if action == "move":
+                return ctrl.move(self._finite(body, "dx"), self._finite(body, "dy"))
+            if action == "minimize":
+                return ctrl.minimize()
+            if action == "toggle-max":
+                return ctrl.toggle_maximize()
+            if action == "close":
+                return ctrl.close()
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": "unknown action"}
 
     def model_files_present(self) -> bool:
         return quick_check(self._model_dir())

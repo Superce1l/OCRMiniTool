@@ -1,7 +1,9 @@
 /* ============================================================
    app.js — OCR MiniTool 前端逻辑
-   版面交互骨架沿用 STTMiniTool：侧栏视图切换 + SSE 进度 + 状态点。
+   版面交互骨架沿用 STTMiniTool：顶栏 rail 视图切换（兼自绘标题栏）+ SSE 进度 + 状态点。
    视图：识别（拖图/多选 → 识别 → Markdown 结果）/ 模型 / 设置。
+   样式为「仪器台」设计系统（css/app.css，规范见 docs/design/DESIGN.md）；
+   外观默认深色，浅色「冷白」/ 跟随系统在设置里可切。
    文案统一走 I18N.t()（语言文件 webview/locales/*.json，与后端共用）；
    语言切换经 I18N.onChange → retranslate() 重渲染动态区域。
    ============================================================ */
@@ -244,6 +246,13 @@ $("#nav").addEventListener("click", e => {
 });
 $("#model-status").addEventListener("click", () => switchView("model"));
 
+/* 活动提示（设计系统「仪器台」）：顶栏标签前亮一枚冷光点——识别进行中亮在「识别」
+   标签，模型下载 / 加载中亮在「模型」标签；人在别的页也能看到有事情正在发生。 */
+function setNavBusy(view, on) {
+  const b = document.querySelector(`.nav-item[data-view="${view}"]`);
+  if (b) b.classList.toggle("busy", !!on);
+}
+
 /* ── 主题 / 缩放 ──────────────────────────────────────── */
 const mqDark = window.matchMedia?.("(prefers-color-scheme: dark)");
 function applyTheme(pref) {
@@ -252,7 +261,7 @@ function applyTheme(pref) {
 }
 mqDark?.addEventListener?.("change", () => {
   // 主题偏好存在设置里（get_status 不带 theme，见 F18），不要读 state.status
-  if ((state.settings?.theme || "light") === "system") applyTheme("system");
+  if ((state.settings?.theme || "dark") === "system") applyTheme("system");
 });
 
 /* 界面缩放（B4）：CSS 里全站都是 px，改根字号不会缩放任何控件。
@@ -333,6 +342,7 @@ function applyStatus(s) {
   dot.title = t("status.dirTip", { dir: st.modelDir || "" });
 
   $("#app-version").textContent = "v" + (st.version || "—");
+  setNavBusy("model", st.modelState === "downloading" || st.modelState === "loading");
   renderModelPage();
   renderRunButtons();
 }
@@ -344,6 +354,7 @@ function renderRunButtons() {
   $("#btn-run").disabled = !ready || state.running || !hasInput;
   $("#btn-cancel").disabled = !state.running;
   $("#btn-open-dir").disabled = false;
+  setNavBusy("ocr", state.running);
   // F15：运行中冻结输入区——改了也不生效的控件必须在视觉上锁住，
   // 否则用户会以为新文件/新提示词已经进到本次识别里。
   $("#prompt-box").disabled = state.running;
@@ -465,6 +476,8 @@ function renderFiles() {
   const total = state.files.length + state.pathFiles.length;
   box.hidden = !total;
   box.innerHTML = uploadChips + pathChips;
+  // 已选文件时拖放区收成一条（仍是拖放目标，可继续追加）
+  $(".dz")?.classList.toggle("has-files", total > 0);
   const summary = $("#file-summary");
   summary.hidden = !total;
   if (total) {
@@ -1696,7 +1709,7 @@ function renderModelPage() {
   // 错误横幅
   const msg = $("#model-msg");
   if (st.modelState === "error" && st.modelError) {
-    msg.innerHTML = `<div class="banner banner-warn" style="margin-top:12px">
+    msg.innerHTML = `<div class="banner banner-warn">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
       <div>${escapeHtml(st.modelError)}</div></div>`;
   } else {
@@ -1769,7 +1782,7 @@ async function loadEnv() {
 function renderFlavorCard() {
   const env = state.env, list = $("#flavor-list");
   if (!env || !env.ok) {
-    list.innerHTML = `<div class="d" style="opacity:.6;padding:6px 0">${escapeHtml(env?.error || t("env.checking"))}</div>`;
+    list.innerHTML = `<div class="mc-info"><div class="d">${escapeHtml(env?.error || t("env.checking"))}</div></div>`;
     $("#flavor-chip").textContent = t("env.checking");
     $("#btn-flavor-download").disabled = true;
     return;
@@ -1777,6 +1790,7 @@ function renderFlavorCard() {
   const pick = state.envFlavor || env.selected || env.recommended;
   const installedFlavor = env.installed?.flavor;
 
+  // 单选卡（设计系统「仪器台」.radio-card）：选中 = 墨色描边 + 实心单选；不适用的整卡半透明
   list.innerHTML = env.options.map(o => {
     const active = o.key === pick;
     const badges = [
@@ -1784,17 +1798,15 @@ function renderFlavorCard() {
       o.installed ? `<span class="chip chip-ok">${escapeHtml(t("env.installed"))}</span>` : "",
       !o.suitable ? `<span class="chip chip-muted">${escapeHtml(t("env.unsuitable"))}</span>` : "",
     ].join("");
+    const size = o.size_mb >= 1024 ? (o.size_mb / 1024).toFixed(1) + " GB" : o.size_mb + " MB";
     return `
-    <label class="mc-meta" style="display:flex;align-items:flex-start;gap:10px;padding:10px;border:1px solid var(--line);border-radius:10px;margin-top:8px;cursor:pointer;${active ? "border-color:var(--accent);background:var(--accent-soft,rgba(0,0,0,.03))" : ""}" data-flavor="${o.key}">
-      <input type="radio" name="flavor" value="${o.key}" ${active ? "checked" : ""} ${env.envDownloading ? "disabled" : ""} style="margin-top:3px">
-      <span style="flex:1">
-        <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <b>${escapeHtml(o.label)}</b>
-          <span style="opacity:.6">${o.size_mb >= 1024 ? (o.size_mb / 1024).toFixed(1) + " GB" : o.size_mb + " MB"}</span>
-          ${badges}
-        </span>
-        <span style="display:block;opacity:.75;margin-top:2px">${escapeHtml(o.desc)}</span>
-        ${o.note ? `<span style="display:block;color:#b45309;margin-top:2px">${escapeHtml(o.note)}</span>` : ""}
+    <label class="radio-card${active ? " sel" : ""}${o.suitable ? "" : " dim"}" data-flavor="${o.key}">
+      <input type="radio" name="flavor" value="${o.key}" ${active ? "checked" : ""} ${env.envDownloading ? "disabled" : ""}>
+      <span class="rd" aria-hidden="true"></span>
+      <span class="info">
+        <span class="t"><b>${escapeHtml(o.label)}</b><span class="sz">${escapeHtml(size)}</span>${badges}</span>
+        <span class="d">${escapeHtml(o.desc)}</span>
+        ${o.note ? `<span class="note">${escapeHtml(o.note)}</span>` : ""}
       </span>
     </label>`;
   }).join("");
@@ -1936,7 +1948,8 @@ function fillSettings(s) {
   $("#set-out-dir").value = s.outputDir || "";
   setScaleSelect(s.scale || 100);
   $$("#set-device button").forEach(b => b.classList.toggle("on", b.dataset.v === (s.devicePref || "auto")));
-  $$("#set-theme button").forEach(b => b.classList.toggle("on", b.dataset.v === (s.theme || "light")));
+  // 外观默认深色（设计系统「仪器台」主视觉；与 css :root 默认 token 一致）
+  $$("#set-theme button").forEach(b => b.classList.toggle("on", b.dataset.v === (s.theme || "dark")));
   $$("#set-outfmt button").forEach(b => b.classList.toggle("on", b.dataset.v === (s.outFormat || "md")));
   renderLangOptions(s.languages);
   $("#set-lang").value = s.lang || "zh";
@@ -1954,7 +1967,7 @@ function fillSettings(s) {
   setBoolSetting(s, "extractImages", "#set-extract-images");
   setBoolSetting(s, "historyThumbs", "#set-history-thumbs");
   renderPythonSettings(s);
-  applyTheme(s.theme || "light");
+  applyTheme(s.theme || "dark");
   applyScale(s.scale || 100);
   // 语言变化：加载对应语言包并重渲染（后端文案由 set_settings 同步）
   const wantLang = s.lang || "zh";
@@ -2131,7 +2144,7 @@ function renderProbeResult(r) {
   const out = $("#py-probe-out");
   $("#py-probe-row").hidden = false;
   if (!r.ok) {
-    out.innerHTML = `<span style="color:#b45309">${escapeHtml(r.error || "probe failed")}</span>`;
+    out.innerHTML = `<span class="probe-warn">${escapeHtml(r.error || "probe failed")}</span>`;
     return;
   }
   const rows = [
@@ -2144,11 +2157,12 @@ function renderProbeResult(r) {
     ["Transformers", r.transformers || t("env.notInstalled")],
     ["pywebview", r.pywebview || t("env.notInstalled")],
   ];
+  // 配色走 class（probe-warn / probe-ok）以随主题走，不再写死浅色主题下的十六进制色值
   out.innerHTML = rows.map(([k, v]) =>
-    `<div><span style="opacity:.6">${escapeHtml(k)}:</span> ${escapeHtml(String(v))}</div>`).join("") +
+    `<div><span class="k">${escapeHtml(k)}:</span> ${escapeHtml(String(v))}</div>`).join("") +
     (r.depsOk
-      ? `<div style="color:#15803d;margin-top:4px">${escapeHtml(t("py.depsOkHint"))}</div>`
-      : `<div style="color:#b45309;margin-top:4px">${escapeHtml(t("py.depsMissing"))}</div>`);
+      ? `<div class="verdict probe-ok">${escapeHtml(t("py.depsOkHint"))}</div>`
+      : `<div class="verdict probe-warn">${escapeHtml(t("py.depsMissing"))}</div>`);
 }
 $("#btn-python-browse").addEventListener("click", async () => {
   try {

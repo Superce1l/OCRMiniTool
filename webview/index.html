@@ -3,45 +3,49 @@
 <head>
 <meta charset="utf-8">
 <!-- CSP：脚本只允许外部同源文件；结果区的 HTML 直通另经 app.js 白名单重建，
-     这里作为第二道防线（禁内联 handler / 禁远程样式与帧 / 禁 object）。
-     注意：file:// 直接打开本文件时浏览器把它当不透明源，'self' 不匹配，
-     设计预览请改用本地静态服务器或正常启动应用。 -->
+      这里作为第二道防线（禁内联 handler / 禁远程样式与帧 / 禁 object）。
+      注意：file:// 直接打开本文件时浏览器把它当不透明源，'self' 不匹配，
+      设计预览请改用本地静态服务器或正常启动应用。 -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>OCR MiniTool</title>
 <link rel="icon" type="image/png" href="favicon.png">
-<link rel="stylesheet" href="css/app.css?v=3">
+<!-- 设计系统「仪器台」（docs/design/DESIGN.md，与 STTMiniTool v2.5.3 同源）：
+      深色为 :root 默认 token，浅色「冷白」由 JS 依设置挂 data-theme="light" 覆盖；
+      外观默认值见 webview_backend.DEFAULT_SETTINGS。 -->
+<link rel="stylesheet" href="css/app.css?v=4">
 </head>
 <body>
 <div class="app">
 
-  <!-- ════════════ 侧栏 ════════════ -->
-  <aside class="sidebar">
+  <!-- ════════════ 顶栏导航 ════════════ -->
+  <!-- 原生窗口没有系统标题栏（Win10 上它的颜色改不了）：整条顶栏兼作标题栏——
+        空白处拖动移窗、双击最大化，右侧三个窗口按钮由 js/windowControls.js 接到
+        /api/window。非原生窗口（浏览器 / mock）不挂 html.native，按钮不显示。 -->
+  <header class="rail" id="rail">
     <div class="brand">
       <div class="logo" data-i18n-title="app.name" title="OCR MiniTool">
-        <svg viewBox="0 0 48 48" fill="none">
-          <rect x="4" y="4" width="40" height="40" rx="10" fill="#0E7490"/>
-          <path d="M12 15h24" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
-          <path d="M12 21h13" stroke="#A5E3F4" stroke-width="3" stroke-linecap="round"/>
-          <path d="M12 27h9" stroke="#A5E3F4" stroke-width="3" stroke-linecap="round"/>
-          <circle cx="29" cy="30" r="6.5" stroke="#fff" stroke-width="3"/>
-          <path d="M33.8 34.8L38 39" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+        <!-- 品牌标记：取景框四角 + 三行文字（墨色单色，随主题反色）；与 assets/icon.ico 同一几何 -->
+        <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
+          <rect x="1" y="1.5" width="6" height="1.5" rx=".75"/><rect x="1" y="1.5" width="1.5" height="6" rx=".75"/>
+          <rect x="11" y="1.5" width="6" height="1.5" rx=".75"/><rect x="15.5" y="1.5" width="1.5" height="6" rx=".75"/>
+          <rect x="1" y="15" width="6" height="1.5" rx=".75"/><rect x="1" y="10.5" width="1.5" height="6" rx=".75"/>
+          <rect x="11" y="15" width="6" height="1.5" rx=".75"/><rect x="15.5" y="10.5" width="1.5" height="6" rx=".75"/>
+          <rect x="5.5" y="6" width="7" height="1.6" rx=".8"/><rect x="5.5" y="8.2" width="7" height="1.6" rx=".8"/><rect x="5.5" y="10.4" width="4.5" height="1.6" rx=".8"/>
         </svg>
       </div>
-      <div class="name" data-i18n="app.name">OCR MiniTool</div>
+      <span class="w">OCRMiniTool</span>
+      <span class="name" data-i18n="app.name">OCR MiniTool</span>
     </div>
 
     <nav class="nav" id="nav">
       <button class="nav-item active" data-view="ocr">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M9 13h6M9 17h4"/></svg>
         <span class="lbl" data-i18n="nav.ocr">Recognize</span>
       </button>
       <button class="nav-item" data-view="model">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>
         <span class="lbl" data-i18n="nav.model">Model</span>
       </button>
       <button class="nav-item" data-view="settings">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span class="lbl" data-i18n="nav.settings">Settings</span>
       </button>
     </nav>
@@ -51,46 +55,69 @@
         <span class="dot"></span><span class="t" id="model-status-t" data-i18n="status.notLoadedInitial">Model not loaded</span>
       </div>
     </div>
-  </aside>
+
+    <!-- 窗口按钮（自绘标题栏）：仅原生窗口显示；最大化/还原图标由 .maximized 切换 -->
+    <div class="win-controls" id="win-controls" hidden>
+      <button class="win-btn" id="win-min" type="button" data-i18n-title="win.min" aria-label="Minimize">
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" stroke="currentColor" stroke-width="1" vector-effect="non-scaling-stroke"/></svg>
+      </button>
+      <button class="win-btn win-max" id="win-max" type="button" data-i18n-title="win.max" aria-label="Maximize">
+        <svg class="g-max" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/></svg>
+        <svg class="g-restore" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="2.5" width="7" height="7" rx="1.2" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/><path d="M2.8 2.5V1.7A1.2 1.2 0 0 1 4 0.5h4.3A1.2 1.2 0 0 1 9.5 1.7V6a1.2 1.2 0 0 1-1.2 1.2h-.8" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/></svg>
+      </button>
+      <button class="win-btn win-close" id="win-close" type="button" data-i18n-title="win.close" aria-label="Close">
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0.5 0.5l9 9M9.5 0.5l-9 9" stroke="currentColor" vector-effect="non-scaling-stroke"/></svg>
+      </button>
+    </div>
+  </header>
 
   <!-- ════════════ 主区 ════════════ -->
   <div class="main">
-    <header class="topbar">
+    <!-- 视图标题行：与内容列左对齐 -->
+    <div class="view-head">
       <h1 id="view-title" data-i18n="view.ocr">Image Recognition</h1>
-    </header>
-
-    <!-- 后端不可达（mock 模式）时不可静默：常驻横幅说明当前是演示数据 -->
-    <div class="banner banner-warn mode-banner" id="mode-banner" hidden>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-      <div data-i18n="mode.offlineBanner">Backend unreachable — demo mode is on; recognition and settings are disabled. Start the app from the desktop shortcut.</div>
     </div>
 
-    <!-- 错误置顶（B11）：错误不能只写页面最底部的日志区；这里常驻在 .view-host 之上，
-         任何视图都可见，点右侧 × 关闭（下一次报错会重新出现） -->
-    <div class="banner banner-warn alert-banner" id="alert-banner" role="alert" hidden>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>
-      <div id="alert-text"></div>
-      <button class="alert-close" id="alert-close" type="button" data-i18n-title="alert.dismiss" data-i18n-aria="alert.dismiss" title="Dismiss" aria-label="Dismiss">×</button>
+    <!-- 横幅位：跨视图常驻（不随 .view-host 滚动）-->
+    <div class="banner-slot">
+      <!-- 后端不可达（mock 模式）时不可静默：常驻横幅说明当前是演示数据 -->
+      <div class="banner banner-warn mode-banner" id="mode-banner" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        <div data-i18n="mode.offlineBanner">Backend unreachable — demo mode is on; recognition and settings are disabled. Start the app from the desktop shortcut.</div>
+      </div>
+
+      <!-- 错误置顶（B11）：错误不能只写页面最底部的日志区；这里常驻在 .view-host 之上，
+            任何视图都可见，点右侧 × 关闭（下一次报错会重新出现） -->
+      <div class="banner banner-warn alert-banner" id="alert-banner" role="alert" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>
+        <div id="alert-text"></div>
+        <button class="alert-close" id="alert-close" type="button" data-i18n-title="alert.dismiss" data-i18n-aria="alert.dismiss" title="Dismiss" aria-label="Dismiss">×</button>
+      </div>
     </div>
 
     <div class="view-host">
 
       <!-- ───── 图片识别 ───── -->
       <section class="view active" data-view="ocr">
-        <div class="drop" id="drop" role="button" tabindex="0" data-i18n-aria="aria.dropZone">
-          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-4.5-4.5L7 20"/></svg></div>
-          <div class="big" data-i18n-html="drop.big">Drop images here, or <b>click to browse</b></div>
-          <div class="sub" data-i18n="drop.sub">Supports jpg / png / bmp / webp / tiff, multi-select; PDFs are converted page-by-page automatically</div>
-          <div class="pick-row"><button class="btn btn-ghost btn-sm" id="btn-pick" data-i18n="drop.pick">Choose files…</button><button class="btn btn-ghost btn-sm" id="btn-pick-dir" data-i18n="drop.pickDir">Choose folder…</button></div>
+        <!-- 取景框式拖放区：四角括号 + 文字行装饰层，#drop 本体的内容由 JS 管理 -->
+        <div class="dz">
+          <div class="dz-wave" aria-hidden="true"></div>
+          <i class="dz-c c1"></i><i class="dz-c c2"></i><i class="dz-c c3"></i><i class="dz-c c4"></i>
+          <div class="drop" id="drop" role="button" tabindex="0" data-i18n-aria="aria.dropZone">
+            <div class="big" data-i18n-html="drop.big">Drop images here, or <b>click to browse</b></div>
+            <div class="sub" data-i18n="drop.sub">Supports jpg / png / bmp / webp / tiff, multi-select; PDFs are converted page-by-page automatically</div>
+            <div class="pick-row"><button class="btn btn-sm" id="btn-pick" data-i18n="drop.pick">Choose files…</button><button class="btn btn-sm" id="btn-pick-dir" data-i18n="drop.pickDir">Choose folder…</button></div>
+          </div>
         </div>
 
         <!-- 已选文件列表 -->
         <div id="file-list" class="file-list" hidden></div>
         <div id="file-summary" class="file-summary" hidden>
           <span id="file-summary-text"></span>
-          <button class="btn btn-ghost btn-sm" id="btn-clear-files" data-i18n="btn.clearFiles">Clear</button>
+          <button class="btn btn-sm" id="btn-clear-files" data-i18n="btn.clearFiles">Clear</button>
         </div>
 
+        <!-- 参数靠左像读一行规格；动作靠右 -->
         <div class="controls">
           <div class="seg" id="ocr-mode" data-i18n-title="ocr.modeTip" title="">
             <button data-v="merged" class="on" data-i18n="ocr.modeMerged">Merged parsing</button><button data-v="batch" data-i18n="ocr.modeBatch">Batch</button>
@@ -116,11 +143,17 @@
           </button>
         </div>
 
-        <!-- 识别提示（可选 prompt）-->
-        <div class="hint-head">
-          <div class="l"><span class="t" data-i18n="ocr.promptTitle">Recognition prompt (optional)</span><span class="d" data-i18n="ocr.promptDesc">Leave empty for the model default (document parsing); type a custom prompt to fine-tune the output</span></div>
+        <!-- 识别指令（可选 prompt）：默认折叠成一行 disclosure，展开才出文本域 -->
+        <div class="disclose">
+          <details id="prompt-disc">
+            <summary>
+              <span data-i18n="ocr.promptTitle">Recognition prompt (optional)</span>
+              <span class="d" data-i18n="ocr.promptDesc">Leave empty for the model default (document parsing); type a custom prompt to fine-tune the output</span>
+              <span class="plus"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
+            </summary>
+            <textarea class="input" id="prompt-box" data-i18n-placeholder="ocr.promptPlaceholder" placeholder=""></textarea>
+          </details>
         </div>
-        <textarea class="input" id="prompt-box" data-i18n-placeholder="ocr.promptPlaceholder" placeholder=""></textarea>
 
         <div class="progress" id="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-aria="aria.progress" hidden>
           <div class="meta"><span class="s" id="prog-status" data-i18n="prog.running">Recognizing</span><span class="p" id="prog-pct">0%</span></div>
@@ -135,26 +168,26 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
             <div id="result-warn-body"></div>
           </div>
-          <!-- 批量模式：失败项重试 -->
+          <!-- 批量模式：失败项重试 / 成功项合并导出 -->
           <div class="batch-actions" id="batch-actions" hidden>
-            <button class="btn btn-ghost btn-sm" id="btn-export-all" data-i18n="btn.exportAll">Export all (merged)</button>
-            <button class="btn btn-ghost btn-sm" id="btn-retry-failed" data-i18n="btn.retryFailed">Retry failed</button>
+            <button class="btn btn-sm" id="btn-export-all" data-i18n="btn.exportAll">Export all (merged)</button>
+            <button class="btn btn-sm" id="btn-retry-failed" data-i18n="btn.retryFailed">Retry failed</button>
           </div>
-          <!-- 批量模式：逐文件结果列表（点击查看该文件内容/失败原因） -->
+          <!-- 批量模式：逐文件结果列表（账本行；点击查看该文件内容/失败原因） -->
           <div class="batch-list" id="batch-list" hidden></div>
           <!-- 批量失败项的完整错误（不截断，供排查） -->
           <div class="batch-error" id="batch-error" hidden></div>
-          <!-- 页缩略图 + 分页标签（多页时） -->
+          <!-- 页标签（多页时） -->
           <div class="page-tabs" id="page-tabs" hidden></div>
           <!-- E17 结果内查找/替换（有结果时显示；作用范围=当前页/整篇） -->
           <div class="find-bar" id="find-bar" hidden>
             <input class="input find-input" id="find-text" type="search" data-i18n-placeholder="result.search" data-i18n-aria="result.search" placeholder="Find in result" spellcheck="false">
             <input class="input find-input" id="replace-text" type="search" data-i18n-placeholder="result.replaceWith" data-i18n-aria="result.replaceWith" placeholder="Replace with" spellcheck="false">
             <span class="find-info" id="find-info" aria-live="polite"></span>
-            <button class="btn btn-ghost btn-sm" id="find-prev" data-i18n="result.searchPrev">Previous</button>
-            <button class="btn btn-ghost btn-sm" id="find-next" data-i18n="result.searchNext">Next</button>
-            <button class="btn btn-ghost btn-sm" id="find-replace" data-i18n="result.replace">Replace</button>
-            <button class="btn btn-ghost btn-sm" id="find-replace-all" data-i18n="result.replaceAll">Replace all</button>
+            <button class="btn btn-sm" id="find-prev" data-i18n="result.searchPrev">Previous</button>
+            <button class="btn btn-sm" id="find-next" data-i18n="result.searchNext">Next</button>
+            <button class="btn btn-sm" id="find-replace" data-i18n="result.replace">Replace</button>
+            <button class="btn btn-sm" id="find-replace-all" data-i18n="result.replaceAll">Replace all</button>
           </div>
           <div class="md-wrap">
             <div class="md-views">
@@ -177,99 +210,107 @@
         <div class="log" id="ocr-log" role="log" aria-live="polite" data-i18n-aria="aria.log" hidden></div>
       </section>
 
-      <!-- ───── 模型 ───── -->
+      <!-- ───── 模型与设备：两栏检查单 ───── -->
       <section class="view" data-view="model">
-        <div class="sec-title" data-i18n="model.envTitle">Runtime environment</div>
-        <div id="env-panel" class="health-panel"></div>
+        <div class="model-cols">
+          <aside class="model-side">
+            <!-- 运行环境自检：PyTorch / Transformers / 计算设备（6px 状态点，右侧等宽详情）。列表由 app.js renderModelPage 依 /api/status 填充 -->
+            <div class="sec-title"><span class="no">01</span><span data-i18n="model.envTitle">Runtime environment</span></div>
+            <div id="env-panel" class="health-panel"></div>
+          </aside>
 
-        <div class="sec-title" data-i18n="model.engineTitle">Inference engine (PyTorch runtime)</div>
-        <div class="model-card">
-          <div class="mc-head">
+          <div class="model-main">
+            <!-- 推理引擎组件（torch 运行时，按硬件选装）：单选卡 -->
+            <div class="sec-title"><span class="no">02</span><span data-i18n="model.engineTitle">Inference engine (PyTorch runtime)</span></div>
             <div class="mc-info">
               <div class="d" data-i18n="model.engineDesc">The app ships without PyTorch — pick the runtime matching your hardware and download it once. NVIDIA GPU users should choose CUDA.</div>
             </div>
-          </div>
-          <div id="flavor-list"></div>
-          <div class="model-state-row" style="margin-top:10px">
-            <span class="chip" id="flavor-chip" data-i18n="env.checking">Checking…</span>
-            <div class="sp"></div>
-            <button class="btn btn-ghost btn-sm" id="btn-flavor-cancel" hidden data-i18n="btn.cancel">Cancel</button>
-            <button class="btn btn-primary btn-sm" id="btn-flavor-download" disabled data-i18n="env.download">Download component</button>
-          </div>
-          <div class="progress" id="flavor-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-aria="aria.progress" hidden style="margin-top:10px">
-            <div class="bar"><i id="flavor-bar" style="width:0%"></i></div>
-            <div class="status" id="flavor-status"></div>
-          </div>
-        </div>
+            <div id="flavor-list" class="radio-cards"></div>
+            <div class="model-state-row">
+              <span class="chip" id="flavor-chip" data-i18n="env.checking">Checking…</span>
+              <div class="sp"></div>
+              <button class="btn btn-ghost btn-sm" id="btn-flavor-cancel" hidden data-i18n="btn.cancel">Cancel</button>
+              <button class="btn btn-primary btn-sm" id="btn-flavor-download" disabled data-i18n="env.download">Download component</button>
+            </div>
+            <div class="progress" id="flavor-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-aria="aria.progress" hidden>
+              <div class="bar"><i id="flavor-bar" style="width:0%"></i></div>
+              <div class="status" id="flavor-status"></div>
+            </div>
 
-        <div class="sec-title" data-i18n="model.section">OCR model</div>
-        <div class="model-card">
-          <div class="mc-head">
+            <!-- OCR 模型：Unlimited-OCR-2 -->
+            <div class="sec-title"><span class="no">03</span><span data-i18n="model.section">OCR model</span></div>
             <div class="mc-info">
               <div class="t">Unlimited-OCR-2 <span class="chip chip-accent">baidu · MIT</span></div>
               <div class="d" data-i18n="model.desc">Baidu's open-source long-document parsing model (~3.3B params, MoE + vision encoder). Supports multi-page merged parsing (cross-page context) and single-page dynamic slicing; outputs Markdown.</div>
             </div>
+            <div class="mc-meta" id="model-meta"></div>
+
+            <div class="model-state-row">
+              <span class="chip" id="model-state-chip" data-i18n="model.checking">Checking…</span>
+            </div>
+
+            <div id="model-msg"></div>
+
+            <div class="model-load-row">
+              <button class="btn btn-primary" id="btn-model-download" data-i18n="model.download">Download model (~6.8 GB)</button>
+              <button class="btn btn-primary" id="btn-model-load" disabled data-i18n="model.load">Load model</button>
+              <button class="btn btn-ghost" id="btn-model-cancel" hidden data-i18n="btn.cancel">Cancel</button>
+              <div class="progress" id="model-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-aria="aria.progress" hidden>
+                <div class="meta"><span class="s" id="model-prog-status" data-i18n="model.preparing">Preparing…</span><span class="p" id="model-prog-pct">0%</span></div>
+                <div class="bar"><i id="model-prog-bar" style="width:0%"></i></div>
+              </div>
+            </div>
+
+            <!-- 诊断 -->
+            <div class="banner banner-info">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+              <div data-i18n="model.cudaBanner">With an NVIDIA GPU, CUDA + bfloat16 is used automatically (requires the CUDA build of PyTorch); otherwise CPU is used (slower: ~1–5 min per page, multi-page scales with page count). 16 GB+ of RAM recommended.</div>
+            </div>
           </div>
-          <div class="mc-meta" id="model-meta"></div>
-
-          <div class="model-state-row">
-            <span class="chip" id="model-state-chip" data-i18n="model.checking">Checking…</span>
-          </div>
-        </div>
-
-        <div id="model-msg"></div>
-
-        <div class="model-load-row" style="display:flex;align-items:center;gap:12px;margin-top:14px">
-          <button class="btn btn-primary" id="btn-model-download" data-i18n="model.download">Download model (~6.8 GB)</button>
-          <button class="btn btn-primary" id="btn-model-load" disabled data-i18n="model.load">Load model</button>
-          <button class="btn btn-ghost" id="btn-model-cancel" hidden data-i18n="btn.cancel">Cancel</button>
-          <div class="progress" id="model-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-aria="aria.progress" hidden style="flex:1;margin:0">
-            <div class="meta"><span class="s" id="model-prog-status" data-i18n="model.preparing">Preparing…</span><span class="p" id="model-prog-pct">0%</span></div>
-            <div class="bar"><i id="model-prog-bar" style="width:0%"></i></div>
-          </div>
-        </div>
-
-        <div class="banner banner-info" style="margin-top:16px">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
-          <div data-i18n="model.cudaBanner">With an NVIDIA GPU, CUDA + bfloat16 is used automatically (requires the CUDA build of PyTorch); otherwise CPU is used (slower: ~1–5 min per page, multi-page scales with page count). 16 GB+ of RAM recommended.</div>
         </div>
       </section>
 
-      <!-- ───── 设置 ───── -->
+      <!-- ───── 设置：纯行列表 ───── -->
       <section class="view settings" data-view="settings">
-        <div class="card">
-          <div class="row"><div class="label"><div class="t" data-i18n="set.modelDir">Model download location</div><div class="d" data-i18n="set.modelDirDesc">Storage directory for Unlimited-OCR-2; empty = models/Unlimited-OCR-2 under the app folder</div></div>
-            <div class="with-browse"><input class="input mono" id="set-model-dir" data-i18n-placeholder="set.modelDirPlaceholder" placeholder="" style="width:260px;max-width:100%"><button class="btn btn-ghost btn-sm" id="btn-model-dir-browse" data-i18n="set.browse">Browse…</button></div></div>
-          <div class="row"><div class="label"><div class="t" data-i18n="set.mirror">HuggingFace mirror</div><div class="d" data-i18n="set.mirrorDesc">Use a mirror (e.g. hf-mirror.com) when huggingface.co is slow or unreachable</div></div>
-            <input class="input mono" id="set-mirror" placeholder="hf-mirror.com" style="width:200px;max-width:100%"></div>
-          <div class="row"><div class="label"><div class="t" data-i18n="set.device">Inference device</div><div class="d" data-i18n="set.deviceDesc">auto = CUDA when an NVIDIA GPU is present, otherwise CPU</div></div>
-            <div class="seg" id="set-device"><button data-v="auto" class="on" data-i18n="set.deviceAuto">Auto</button><button data-v="cuda">CUDA</button><button data-v="cpu">CPU</button></div></div>
+        <div class="sec-title"><span class="no">01</span><span data-i18n="set.groupGeneral">General</span></div>
+        <div class="settings-group">
           <div class="row"><div class="label"><div class="t" data-i18n="set.outfmt">Output format</div><div class="d" data-i18n="set.outfmtDesc">File format for auto-saved results (the Save button follows it too)</div></div>
             <div class="seg" id="set-outfmt"><button data-v="md" class="on">Markdown</button><button data-v="txt" data-i18n="set.outfmtTxt">Plain text</button><button data-v="json" data-i18n="set.outfmtJson">JSON (pages/blocks)</button><button data-v="docx" data-i18n="set.outfmtDocx">Word (.docx)</button><button data-v="xlsx" data-i18n="set.outfmtXlsx">Excel (.xlsx)</button></div></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.outDir">Output directory</div><div class="d" data-i18n="set.outDirDesc">Where recognition results are saved; empty = the default outputs/ folder under the app directory. Changing it does not move existing files.</div></div>
-            <div class="with-browse"><input class="input mono" id="set-out-dir" placeholder="" spellcheck="false" style="width:260px;max-width:100%"><button class="btn btn-ghost btn-sm" id="btn-out-dir-browse" data-i18n="btn.browse">Browse…</button></div></div>
+            <div class="with-browse"><input class="input mono" id="set-out-dir" placeholder="" spellcheck="false"><button class="btn btn-ghost btn-sm" id="btn-out-dir-browse" data-i18n="btn.browse">Browse…</button></div></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.theme">Appearance</div></div>
-            <div class="seg" id="set-theme"><button class="on" data-v="light" data-i18n="set.themeLight">Light</button><button data-v="dark" data-i18n="set.themeDark">Dark</button><button data-v="system" data-i18n="set.themeSystem">Follow system</button></div></div>
+            <div class="seg" id="set-theme"><button class="on" data-v="dark" data-i18n="set.themeDark">Dark</button><button data-v="light" data-i18n="set.themeLight">Light</button><button data-v="system" data-i18n="set.themeSystem">Follow system</button></div></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.scale">UI scale</div><div class="d" data-i18n="set.scaleDesc">Adjust text and control size</div></div>
             <select class="select" id="set-scale"><option value="25">25%</option><option value="50">50%</option><option value="75">75%</option><option value="80">80%</option><option value="90">90%</option><option value="100" selected>100%</option><option value="110">110%</option><option value="125">125%</option><option value="150">150%</option><option value="175">175%</option><option value="200">200%</option></select></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.lang">Language</div><div class="d" data-i18n="set.langDesc">Interface language</div></div>
             <!-- 选项由 JS 按 /api/settings 的 languages 动态填充（母语显示，不随界面语言翻译） -->
             <select class="select" id="set-lang"></select></div>
         </div>
-        <!-- 识别参数（P0：单页上限 / 合并页数 / 切片模式 / 页眉页脚去重） -->
-        <div class="sec-title" data-i18n="set.ocrSection">Recognition parameters</div>
-        <div class="card" id="ocr-params-card">
+
+        <div class="sec-title"><span class="no">02</span><span data-i18n="set.groupModels">Model &amp; download</span></div>
+        <div class="settings-group">
+          <div class="row"><div class="label"><div class="t" data-i18n="set.modelDir">Model download location</div><div class="d" data-i18n="set.modelDirDesc">Storage directory for Unlimited-OCR-2; empty = models/Unlimited-OCR-2 under the app folder</div></div>
+            <div class="with-browse"><input class="input mono" id="set-model-dir" data-i18n-placeholder="set.modelDirPlaceholder" placeholder=""><button class="btn btn-ghost btn-sm" id="btn-model-dir-browse" data-i18n="set.browse">Browse…</button></div></div>
+          <div class="row"><div class="label"><div class="t" data-i18n="set.mirror">HuggingFace mirror</div><div class="d" data-i18n="set.mirrorDesc">Use a mirror (e.g. hf-mirror.com) when huggingface.co is slow or unreachable</div></div>
+            <input class="input mono" id="set-mirror" placeholder="hf-mirror.com"></div>
+          <div class="row"><div class="label"><div class="t" data-i18n="set.device">Inference device</div><div class="d" data-i18n="set.deviceDesc">auto = CUDA when an NVIDIA GPU is present, otherwise CPU</div></div>
+            <div class="seg" id="set-device"><button data-v="auto" class="on" data-i18n="set.deviceAuto">Auto</button><button data-v="cuda">CUDA</button><button data-v="cpu">CPU</button></div></div>
+        </div>
+
+        <!-- 识别参数（P0：单页上限 / 合并页数 / 切片模式 / 页眉页脚去重；E7/E12/E15/E20 追加） -->
+        <div class="sec-title"><span class="no">03</span><span data-i18n="set.ocrSection">Recognition parameters</span></div>
+        <div class="settings-group" id="ocr-params-card">
           <div class="row"><div class="label"><div class="t" data-i18n="set.maxTokens">Max tokens per page</div><div class="d" data-i18n="set.maxTokensDesc">Max tokens generated per page/group; 0 = unlimited. Raise it if output gets truncated (slower).</div></div>
-            <input class="input mono" id="set-max-tokens" type="number" inputmode="numeric" min="256" max="65536" step="256" value="4096" style="width:150px;max-width:100%"></div>
+            <input class="input mono" id="set-max-tokens" type="number" inputmode="numeric" min="256" max="65536" step="256" value="4096"></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.maxMergedPages">Max merged pages</div><div class="d" data-i18n="set.maxMergedPagesDesc">Max pages fed into one merged parse; 0 = unlimited. Lower it for very long documents to reduce truncation.</div></div>
-            <input class="input mono" id="set-max-merged-pages" type="number" inputmode="numeric" min="0" max="200" step="1" value="20" style="width:150px;max-width:100%"></div>
+            <input class="input mono" id="set-max-merged-pages" type="number" inputmode="numeric" min="0" max="200" step="1" value="20"></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.cropMode">Image slicing mode</div><div class="d" data-i18n="set.cropModeDesc">auto picks by image size; gundam = dynamic slicing (steadier for long docs); base = single-page basic mode.</div></div>
             <div class="seg" id="set-crop-mode"><button data-v="auto" class="on" data-i18n="set.cropAuto">Auto</button><button data-v="gundam" data-i18n="set.cropGundam">Gundam</button><button data-v="base" data-i18n="set.cropBase">Base</button></div></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.dropHeaders">Drop headers and footers</div><div class="d" data-i18n="set.dropHeadersDesc">Try to remove headers, footers and page numbers that repeat on every page.</div></div>
             <label class="switch"><input type="checkbox" id="set-drop-headers" data-i18n-aria="set.dropHeaders"><span class="track"></span></label></div>
           <!-- 第二批（E7/E12）：PDF 页范围 + 后处理两个开关 -->
           <div class="row"><div class="label"><div class="t" data-i18n="set.pdfPages">PDF page range</div><div class="d" data-i18n="set.pdfPagesDesc">Only recognize the given pages of a PDF, e.g. 1-3,5,10- (empty = all pages; PDF only).</div></div>
-            <input class="input mono" id="set-pdf-pages" placeholder="1-3,5,10-" spellcheck="false" style="width:180px;max-width:100%"></div>
+            <input class="input mono" id="set-pdf-pages" placeholder="1-3,5,10-" spellcheck="false"></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.joinLines">Join wrapped lines</div><div class="d" data-i18n="set.joinLinesDesc">Join hard-wrapped paragraph lines into one line (skips code, tables, lists; turn off for poetry and special layouts).</div></div>
             <label class="switch"><input type="checkbox" id="set-join-lines" data-i18n-aria="set.joinLines"><span class="track"></span></label></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.cjkSpacing">Space between CJK and Latin</div><div class="d" data-i18n="set.cjkSpacingDesc">Insert a space between Chinese characters and Latin letters/digits (skips URLs, code and tables).</div></div>
@@ -281,23 +322,26 @@
             <label class="switch"><input type="checkbox" id="set-history-thumbs" data-i18n-aria="set.historyThumbs"><span class="track"></span></label></div>
         </div>
         <!-- Python 解释器（源码运行时显示；冻结版隐藏） -->
-        <div class="card" id="py-card" style="margin-top:14px" hidden>
-          <div class="row"><div class="label"><div class="t" data-i18n="set.pyTitle">Python interpreter</div><div class="d" data-i18n="set.pyDesc">The app normally runs in its bundled venv, whose PyTorch is CPU-only. Point it at another interpreter / venv (e.g. one with CUDA PyTorch); takes effect after an app restart</div></div>
-            <div class="mono" id="py-current" style="font-size:12px;max-width:320px;overflow-wrap:anywhere;text-align:right;opacity:.75"></div></div>
-          <div class="row"><div class="label"><div class="t" data-i18n="set.pyCustom">Custom interpreter path</div><div class="d" data-i18n="set.pyCustomDesc">Accepts python.exe or a venv folder; leave empty to use the default. Run a check before applying — the app restarts into this interpreter</div></div>
-            <div class="with-browse"><input class="input mono" id="set-python-path" style="width:260px;max-width:100%" spellcheck="false"><button class="btn btn-ghost btn-sm" id="btn-python-browse" data-i18n="set.browse">Browse…</button></div></div>
-          <div class="row"><div class="label"><div class="t" data-i18n="set.pyCheck">Check &amp; apply</div><div class="d" data-i18n="set.pyCheckDesc">Check shows the target interpreter's torch / CUDA / transformers; Apply saves and restarts the app</div></div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn btn-ghost btn-sm" id="btn-python-check" data-i18n="set.pyCheckBtn">Check</button>
-              <button class="btn btn-primary btn-sm" id="btn-python-apply" data-i18n="set.pyApplyBtn" disabled>Apply &amp; restart</button>
-              <button class="btn btn-ghost btn-sm" id="btn-python-reset" data-i18n="set.pyResetBtn" hidden>Use default</button>
-            </div></div>
-          <div class="row" id="py-probe-row" hidden><div class="label"><div class="t" data-i18n="set.pyResult">Check result</div></div>
-            <div id="py-probe-out" class="mono" style="font-size:12px;max-width:340px;overflow-wrap:anywhere"></div></div>
+        <div id="py-card" hidden>
+          <div class="sec-title"><span class="no">04</span><span data-i18n="set.pyTitle">Python interpreter</span></div>
+          <div class="settings-group">
+            <div class="row"><div class="label"><div class="t" data-i18n="set.pyCurrent">Current interpreter</div><div class="d" data-i18n="set.pyDesc">The app normally runs in its bundled venv, whose PyTorch is CPU-only. Point it at another interpreter / venv (e.g. one with CUDA PyTorch); takes effect after an app restart</div></div>
+              <div class="mono" id="py-current"></div></div>
+            <div class="row"><div class="label"><div class="t" data-i18n="set.pyCustom">Custom interpreter path</div><div class="d" data-i18n="set.pyCustomDesc">Accepts python.exe or a venv folder; leave empty to use the default. Run a check before applying — the app restarts into this interpreter</div></div>
+              <div class="with-browse"><input class="input mono" id="set-python-path" spellcheck="false"><button class="btn btn-ghost btn-sm" id="btn-python-browse" data-i18n="set.browse">Browse…</button></div></div>
+            <div class="row"><div class="label"><div class="t" data-i18n="set.pyCheck">Check &amp; apply</div><div class="d" data-i18n="set.pyCheckDesc">Check shows the target interpreter's torch / CUDA / transformers; Apply saves and restarts the app</div></div>
+              <div class="btn-group">
+                <button class="btn btn-ghost btn-sm" id="btn-python-check" data-i18n="set.pyCheckBtn">Check</button>
+                <button class="btn btn-primary btn-sm" id="btn-python-apply" data-i18n="set.pyApplyBtn" disabled>Apply &amp; restart</button>
+                <button class="btn btn-ghost btn-sm" id="btn-python-reset" data-i18n="set.pyResetBtn" hidden>Use default</button>
+              </div></div>
+            <div class="row" id="py-probe-row" hidden><div class="label"><div class="t" data-i18n="set.pyResult">Check result</div></div>
+              <div id="py-probe-out" class="probe-out"></div></div>
+          </div>
         </div>
-        <div class="card" style="margin-top:14px;display:flex;align-items:center;gap:12px">
-          <div class="label"><div class="t" style="font-size:13px"><span data-i18n="app.name">OCR MiniTool</span> <span class="chip chip-muted" id="app-version">v—</span></div><div class="d" data-i18n="about.desc">Local inference · your data never leaves this computer</div></div>
-          <div class="sp" style="flex:1"></div>
+        <div class="about">
+          <span data-i18n="app.name">OCR MiniTool</span> <span class="chip chip-muted" id="app-version">v—</span>
+          <span class="d" data-i18n="about.desc">Local inference · your data never leaves this computer</span>
         </div>
       </section>
 
@@ -307,8 +351,9 @@
 
 <input id="hidden-file" type="file" accept=".jpg,.jpeg,.png,.bmp,.webp,.tif,.tiff,.pdf" multiple style="display:none">
 <a id="download-link" style="display:none"></a>
-<script src="js/i18n.js?v=3"></script>
-<script src="js/bridge.js?v=5"></script>
-<script src="js/app.js?v=5"></script>
+<script src="js/i18n.js?v=4"></script>
+<script src="js/bridge.js?v=6"></script>
+<script src="js/app.js?v=6"></script>
+<script src="js/windowControls.js?v=1"></script>
 </body>
 </html>

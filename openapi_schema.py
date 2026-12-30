@@ -187,6 +187,25 @@ def _schemas() -> dict:
                                       "name": {"type": "string"},
                                       "data_b64": {"type": "string"},
                                       "error": {"type": "string"}}),
+        "WindowInfo": _obj({"native": {"type": "boolean",
+                                       "description": "true = 原生 WebView 窗口（无系统标题栏，顶栏兼作标题栏）；"
+                                                      "浏览器 / Edge fallback 为 false，页面不显示窗口按钮"},
+                            "maximized": {"type": "boolean"}},
+                           required=("native", "maximized")),
+        "WindowAction": _obj(
+            {"action": {"type": "string",
+                        "enum": ["drag-start", "move", "minimize", "toggle-max", "close"]},
+             "x": {"type": "number", "description": "drag-start：指针屏幕坐标（CSS px）"},
+             "y": {"type": "number"},
+             "dx": {"type": "number", "description": "move：拖动增量（CSS px）"},
+             "dy": {"type": "number"}},
+            required=("action",)),
+        "WindowActionResult": _obj(
+            {"ok": {"type": "boolean"}, "native": {"type": "boolean"},
+             "maximized": {"type": "boolean", "description": "toggle-max 后的是否最大化"},
+             "restored": {"type": "boolean",
+                          "description": "drag-start：窗口原为最大化、已还原并挪到指针下（页面需重设拖动基准）"},
+             "error": {"type": "string"}}),
     }
 
 
@@ -346,6 +365,13 @@ def build_openapi(app_version: str) -> dict:
         "/api/shutdown": {"post": _op(
             "shutdown", "结束进程（取消任务、最多等 2s、硬退出）", tags=("desktop",),
             responses={"200": _ok(_ref("Ok"))})},
+        "/api/window": {
+            "get": _op("getWindowInfo", "自绘标题栏：是不是原生窗口 / 是否最大化", tags=("desktop",),
+                       responses={"200": _ok(_ref("WindowInfo"))}),
+            "post": _op("windowAction", "自绘标题栏：拖动 / 最小化 / 最大化 / 关闭（仅原生窗口；关闭走 WM_CLOSE，关窗拦截照常生效）",
+                        tags=("desktop",), body=_ref("WindowAction"),
+                        responses={"200": _ok(_ref("WindowActionResult"))}),
+        },
     }
     return {
         "openapi": "3.0.3",
